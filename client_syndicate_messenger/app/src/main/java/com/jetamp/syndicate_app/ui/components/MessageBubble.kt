@@ -62,6 +62,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.jetamp.syndicate_app.data.MessageItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.SyndicVoicePlayer
+import com.jetamp.syndicate_app.data.downloadMediaToLocal
+import com.jetamp.syndicate_app.data.downloadVoiceToLocal
 import com.jetamp.syndicate_app.data.formatVoiceDuration
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider

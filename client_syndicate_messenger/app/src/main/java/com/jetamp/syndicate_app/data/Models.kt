@@ -102,6 +102,31 @@ fun formatVoiceDuration(durationMs: Int): String {
     return "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
 }
 
+/** Penanda id ruang "draft": circle belum dibuat di server sampai pesan pertama dikirim. */
+const val DRAFT_CIRCLE_PREFIX = "draft:"
+
+/**
+ * Circle sementara untuk chat pribadi yang belum punya pesan. Dipakai agar membuka
+ * kontak / "Chat Baru" langsung menampilkan ruang chat TANPA membuat chat kosong di
+ * daftar. Circle asli baru dibuat saat pesan pertama benar-benar dikirim.
+ */
+fun draftDirectCircle(peer: ContactUser): CircleItem = CircleItem(
+    id = "$DRAFT_CIRCLE_PREFIX${peer.id}",
+    name = peer.displayName,
+    kind = "direct",
+    ownerId = "",
+    maxMembers = 2,
+    memberCount = 2,
+    members = listOf(peer)
+)
+
+/** True bila [CircleItem] ini masih berupa draft (belum ada di server). */
+fun CircleItem.isDraftCircle(): Boolean = id.startsWith(DRAFT_CIRCLE_PREFIX)
+
+/** peerId yang terenkripsi di dalam id draft, atau null bila bukan draft. */
+fun CircleItem.draftPeerId(): String? =
+    if (isDraftCircle()) id.removePrefix(DRAFT_CIRCLE_PREFIX) else null
+
 @Immutable
 data class LikeResult(
     val liked: Boolean,

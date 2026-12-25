@@ -1,14 +1,9 @@
 package com.jetamp.syndicate_app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,8 +28,6 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -44,11 +37,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import com.jetamp.syndicate_app.data.CircleItem
 import com.jetamp.syndicate_app.data.ContactUser
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.draftDirectCircle
 import com.jetamp.syndicate_app.ui.components.SwipeableCircleRow
 import com.jetamp.syndicate_app.ui.components.SyndicLuxuryChatBackground
 import com.jetamp.syndicate_app.ui.components.UserAvatar
@@ -69,16 +62,12 @@ fun ChatsTab(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onOpenCircle: (CircleItem) -> Unit,
-    onPreviewChange: (Boolean) -> Unit = {}
+    onPreviewChange: (CircleItem?) -> Unit = {}
 ) {
-    val scope = rememberCoroutineScope()
     var previewCircle by remember { mutableStateOf<CircleItem?>(null) }
-    // Menahan circle terakhir agar kartu pratinjau tetap punya isi selama animasi keluar.
-    var previewShown by remember { mutableStateOf<CircleItem?>(null) }
     // Bottom sheet "Chat Baru": daftar kontak + kolom pencarian, slide-up & bisa diperbesar.
     var showNewChatSheet by remember { mutableStateOf(false) }
     var newChatSearch by remember { mutableStateOf("") }
-    var startingChatFor by remember { mutableStateOf<String?>(null) }
 
     val viewModel: ChatsViewModel = viewModel(
         factory = ChatsViewModelFactory(api, currentUser.id)
@@ -94,11 +83,10 @@ fun ChatsTab(
             .distinctBy { it.id }
     }
 
-    // Laporkan ke induk (MainRoot) saat pratinjau aktif, agar topbar & bottom
-    // navbar ikut diblur — bukan hanya konten tab ini.
+    // Laporkan circle yang sedang dipratinjau ke induk (MainRoot). MainRoot yang
+    // menerapkan satu blur untuk seluruh layar + merender kartu pratinjau di atasnya.
     LaunchedEffect(previewCircle) {
-        onPreviewChange(previewCircle != null)
-        if (previewCircle != null) previewShown = previewCircle
+        onPreviewChange(previewCircle)
     }
 
     LaunchedEffect(Unit) {
@@ -148,17 +136,10 @@ fun ChatsTab(
             .fillMaxSize()
             .background(SyndicColors.PureWhite)
     ) {
-        // Konten utama; diblur saat pratinjau chat terbuka (frosted glass),
-        // bukan digelapkan dengan scrim. Blur memakai edge treatment Unbounded
-        // supaya tepinya melebur halus (tanpa "batas" kotak yang terlihat).
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .blur(
-                    radius = if (previewCircle != null) 20.dp else 0.dp,
-                    edgeTreatment = BlurredEdgeTreatment.Unbounded
-                )
-        ) {
+        // Konten utama. Blur pratinjau ditangani di MainRoot sebagai SATU lapisan
+        // untuk seluruh layar, sehingga di sini tidak ada blur per-elemen (yang
+        // tadinya memunculkan garis batas).
+        Box(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -372,41 +353,6 @@ fun ChatsTab(
                 )
             }
         }
-
-        // Overlay pratinjau chat. Muncul dengan animasi (fade + scale lembut saat
-        // tap-hold) dan menghilang dengan animasi yang sama — bukan hilang mendadak.
-        // Konten di belakang diblur, bukan digelapkan dengan scrim gelap pekat.
-        AnimatedVisibility(
-            visible = previewCircle != null,
-            enter = fadeIn(animationSpec = tween(180)) +
-                scaleIn(
-                    initialScale = 0.88f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessLow
-                    )
-                ),
-            exit = fadeOut(animationSpec = tween(180)) +
-                scaleOut(targetScale = 0.92f, animationSpec = tween(180)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            val circle = previewShown
-            if (circle != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(SyndicColors.PureBlack.copy(alpha = 0.18f))
-                        .clickable(onClick = { previewCircle = null }),
-                    contentAlignment = Alignment.Center
-                ) {
-                    ChatPreviewCard(
-                        api = api,
-                        currentUser = currentUser,
-                        circle = circle
-                    )
-                }
-            }
-        }
     }
 
     // ---- Bottom sheet "Chat Baru" ----
@@ -423,18 +369,11 @@ fun ChatsTab(
                 contacts = acceptedContacts,
                 search = newChatSearch,
                 onSearchChange = { newChatSearch = it },
-                startingChatFor = startingChatFor,
                 onStartChat = { peer ->
-                    startingChatFor = peer.id
-                    scope.launch {
-                        api.ensureDirectCircle(peer.id)
-                            .onSuccess { circle ->
-                                startingChatFor = null
-                                showNewChatSheet = false
-                                onOpenCircle(circle)
-                            }
-                            .onFailure { startingChatFor = null }
-                    }
+                    // Buka ruang chat "draft" langsung tanpa membuat circle di server.
+                    // Chat (circle) baru benar-benar dibuat saat pesan pertama dikirim.
+                    showNewChatSheet = false
+                    onOpenCircle(draftDirectCircle(peer))
                 }
             )
         }
@@ -451,7 +390,6 @@ private fun NewChatSheetContent(
     contacts: List<ContactUser>,
     search: String,
     onSearchChange: (String) -> Unit,
-    startingChatFor: String?,
     onStartChat: (ContactUser) -> Unit
 ) {
     val filtered = contacts.filter { contact ->
@@ -494,7 +432,7 @@ private fun NewChatSheetContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = startingChatFor == null) { onStartChat(contact) }
+                            .clickable { onStartChat(contact) }
                             .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -521,20 +459,12 @@ private fun NewChatSheetContent(
                                 fontSize = 10.sp
                             )
                         }
-                        if (startingChatFor == contact.id) {
-                            androidx.compose.material3.CircularProgressIndicator(
-                                color = SyndicColors.PureBlack,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.ChatBubble,
-                                contentDescription = "Mulai chat",
-                                tint = SyndicColors.PureBlack,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.ChatBubble,
+                            contentDescription = "Mulai chat",
+                            tint = SyndicColors.PureBlack,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                     SyndicDivider()
                 }
@@ -588,12 +518,6 @@ fun ChatPreviewCard(
                     color = SyndicColors.PureBlack,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
-                )
-                Text(
-                    text = "PIN: ${peerUser?.pin ?: "-"}",
-                    color = SyndicColors.InkMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
                 )
             }
         }

@@ -36,6 +36,9 @@ import androidx.compose.ui.unit.sp
 import com.jetamp.syndicate_app.BuildConfig
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.healthCheck
+import com.jetamp.syndicate_app.data.login
+import com.jetamp.syndicate_app.data.register
 import com.jetamp.syndicate_app.ui.theme.SyndicButton
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider

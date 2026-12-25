@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetamp.syndicate_app.data.MessageItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
+import com.jetamp.syndicate_app.data.downloadAvatarToLocal
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 import java.io.File

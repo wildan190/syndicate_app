@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -56,6 +57,27 @@ fun SwipeableCircleRow(
             dampingRatio = Spring.DampingRatioNoBouncy
         ),
         label = "swipe_row_offset"
+    )
+
+    // Feedback tekan ("tap hover"): baris sedikit mengecil & diredupkan saat ditekan,
+    // lalu kembali normal saat dilepas. Karena baris memakai pointerInput mentah
+    // (bukan clickable), status tekan dilacak manual lewat [isPressed].
+    var isPressed by remember(circle.id) { mutableStateOf(false) }
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.97f else 1f,
+        animationSpec = spring(
+            stiffness = Spring.StiffnessMedium,
+            dampingRatio = Spring.DampingRatioNoBouncy
+        ),
+        label = "row_press_scale"
+    )
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (isPressed) 0.72f else 1f,
+        animationSpec = spring(
+            stiffness = Spring.StiffnessMedium,
+            dampingRatio = Spring.DampingRatioNoBouncy
+        ),
+        label = "row_press_alpha"
     )
 
     val isDirect = circle.kind == "direct" || circle.memberCount <= 2
@@ -146,6 +168,11 @@ fun SwipeableCircleRow(
         Row(
             modifier = Modifier
                 .offset { IntOffset(animatedOffsetX.roundToInt(), 0) }
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                    alpha = pressAlpha
+                }
                 .fillMaxWidth()
                 .background(if (hasUnread) Color(0xFFFAFAFA) else SyndicColors.PureWhite)
                 .pointerInput(circle.id) {
@@ -161,14 +188,17 @@ fun SwipeableCircleRow(
                 .pointerInput(circle.id) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        isPressed = true
                         var longPressed = false
                         val longPressJob = scope.launch {
                             kotlinx.coroutines.delay(350)
                             longPressed = true
+                            isPressed = false
                             onPreviewStart()
                         }
                         val up = waitForUpOrCancellation()
                         longPressJob.cancel()
+                        isPressed = false
                         if (longPressed) {
                             onPreviewEnd()
                         } else if (up != null && down.id == up.id) {

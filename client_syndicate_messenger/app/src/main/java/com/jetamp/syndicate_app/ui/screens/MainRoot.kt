@@ -11,10 +11,17 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,6 +75,11 @@ import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.FeedItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.cacheProfile
+import com.jetamp.syndicate_app.data.cachedProfile
+import com.jetamp.syndicate_app.data.clearSession
+import com.jetamp.syndicate_app.data.getProfile
+import com.jetamp.syndicate_app.data.listCircles
 import com.jetamp.syndicate_app.ui.components.UserAvatar
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
@@ -94,9 +106,14 @@ fun MainRoot(
     var displayedCircle by remember { mutableStateOf<CircleItem?>(null) }
     var isLoading by remember { mutableStateOf(true) }
 
-    // True saat pratinjau chat (long-press di daftar chat) aktif -> topbar & bottom
-    // navbar ikut diblur agar efek frosted glass menyeluruh.
-    var chatsPreviewActive by remember { mutableStateOf(false) }
+    // Circle yang sedang dipratinjau (tap-hold di daftar chat). Saat tidak null,
+    // SELURUH layar diblur satu kali dan kartu pratinjau dirender tajam di atasnya.
+    var previewedCircle by remember { mutableStateOf<CircleItem?>(null) }
+    // Menahan circle terakhir agar kartu pratinjau tetap berisi selama animasi keluar.
+    var previewShown by remember { mutableStateOf<CircleItem?>(null) }
+    LaunchedEffect(previewedCircle) {
+        if (previewedCircle != null) previewShown = previewedCircle
+    }
 
     // Halaman Pengaturan (berisi Device ID perangkat) tampil sebagai overlay penuh.
     var showSettings by remember { mutableStateOf(false) }
@@ -233,13 +250,6 @@ fun MainRoot(
             .background(SyndicColors.Canvas)
     ) {
         val isExpanded = maxWidth >= 720.dp
-        // Blur diterapkan ke topbar & bottom navbar saat pratinjau chat aktif,
-        // sehingga efek frosted-glass mencakup seluruh layar (bukan hanya konten).
-        val chromeBlur = if (chatsPreviewActive) {
-            Modifier.blur(18.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
-        } else {
-            Modifier
-        }
 
         Box(
             modifier = Modifier
@@ -248,6 +258,17 @@ fun MainRoot(
                 .fillMaxHeight()
                 .background(SyndicColors.PureWhite)
         ) {
+            // SATU lapisan blur untuk seluruh layar (topbar + konten tab + bottom
+            // bar) saat pratinjau tap-hold aktif. Diblur sekali di level akar agar
+            // tidak ada garis batas antar-elemen yang diblur secara terpisah.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blur(
+                        radius = if (previewedCircle != null) 24.dp else 0.dp,
+                        edgeTreatment = BlurredEdgeTreatment.Unbounded
+                    )
+            ) {
             when {
                 isLoading -> {
                     Box(
@@ -295,7 +316,7 @@ fun MainRoot(
                             Box(modifier = Modifier.width(380.dp).fillMaxHeight()) {
                                 Column(modifier = Modifier.fillMaxSize()) {
                                     SyndicTopBar(
-                                        modifier = chromeBlur,
+                                        modifier = Modifier,
                                         isOnline = isOnline,
                                         searchQuery = if (selectedTab == 0) chatsSearch else null,
                                         onSearchChange = { chatsSearch = it },
@@ -314,7 +335,7 @@ fun MainRoot(
                                                     searchQuery = chatsSearch,
                                                     onSearchChange = { chatsSearch = it },
                                                     onOpenCircle = { selectedCircle = it },
-                                                    onPreviewChange = { chatsPreviewActive = it }
+                                                    onPreviewChange = { previewedCircle = it }
                                                 )
                                                 1 -> ContactsTab(
                                                     api = api,
@@ -355,7 +376,7 @@ fun MainRoot(
                                             }
                                         }
                                     }
-                                    SyndicBottomBar(selectedTab = selectedTab, modifier = chromeBlur) { selectedTab = it }
+                                    SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
                                 }
                             }
                             com.jetamp.syndicate_app.ui.theme.SyndicDivider(modifier = Modifier.fillMaxHeight().width(1.dp))
@@ -401,7 +422,7 @@ fun MainRoot(
                                 // Top bar & bottom bar selalu ter-render (tidak dilepas saat ruang
                                 // chat dibuka) agar area pager tidak berubah ukuran -> tanpa reflow.
                                 SyndicTopBar(
-                                    modifier = chromeBlur,
+                                    modifier = Modifier,
                                     isOnline = isOnline,
                                     searchQuery = if (selectedTab == 0) chatsSearch else null,
                                     onSearchChange = { chatsSearch = it },
@@ -441,7 +462,7 @@ fun MainRoot(
                                                 searchQuery = chatsSearch,
                                                 onSearchChange = { chatsSearch = it },
                                                 onOpenCircle = { selectedCircle = it },
-                                                onPreviewChange = { chatsPreviewActive = it }
+                                                onPreviewChange = { previewedCircle = it }
                                             )
                                             1 -> ContactsTab(
                                                 api = api,
@@ -482,7 +503,7 @@ fun MainRoot(
                                     }
                                 }
 
-                                SyndicBottomBar(selectedTab = selectedTab, modifier = chromeBlur) { selectedTab = it }
+                                SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
                             }
 
                             // Ruang chat ditempatkan di level akar (bukan di dalam halaman
@@ -513,6 +534,43 @@ fun MainRoot(
                     }
                 }
             }
+            }
+
+            // Overlay pratinjau chat — dirender di atas lapisan blur sehingga kartu
+            // pratinjau tetap tajam sementara seluruh layar di belakangnya ter-blur
+            // satu kali (tanpa garis batas antar-elemen).
+            AnimatedVisibility(
+                visible = previewedCircle != null,
+                enter = fadeIn(animationSpec = tween(180)) +
+                    scaleIn(
+                        initialScale = 0.88f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessLow
+                        )
+                    ),
+                exit = fadeOut(animationSpec = tween(180)) +
+                    scaleOut(targetScale = 0.92f, animationSpec = tween(180)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                val shownCircle = previewShown
+                val previewUser = currentUser
+                if (shownCircle != null && previewUser != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(SyndicColors.PureBlack.copy(alpha = 0.18f))
+                            .clickable { previewedCircle = null },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ChatPreviewCard(
+                            api = api,
+                            currentUser = previewUser,
+                            circle = shownCircle
+                        )
+                    }
+                }
+            }
 
             // Overlay halaman Pengaturan (Device ID) di atas seluruh konten tab.
             if (showSettings && currentUser != null) {
@@ -525,333 +583,20 @@ fun MainRoot(
 
     // Bottom sheet pemilih tujuan saat membagikan foto dari galeri.
     if (showSharePicker) {
-        ModalBottomSheet(
-            onDismissRequest = {
+        ShareTargetSheet(
+            api = api,
+            currentUser = currentUser,
+            photoCount = sharePendingFiles.size,
+            circles = shareCircles,
+            loading = shareCirclesLoading,
+            onPick = { circle ->
+                selectedCircle = circle
+                showSharePicker = false
+            },
+            onDismiss = {
                 showSharePicker = false
                 sharePendingFiles = emptyList()
-            },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = SyndicColors.PureWhite
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp)
-            ) {
-                Text(
-                    text = "BAGIKAN KE",
-                    color = SyndicColors.PureBlack,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    letterSpacing = 1.5.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Kirim ${sharePendingFiles.size} foto ke ruang chat:",
-                    color = SyndicColors.InkMuted,
-                    fontSize = 12.sp
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-
-                if (shareCirclesLoading) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 28.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        androidx.compose.material3.CircularProgressIndicator(
-                            color = SyndicColors.PureBlack,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                } else if (shareCircles.isEmpty()) {
-                    Text(
-                        text = "Belum ada ruang chat. Mulai percakapan dulu.",
-                        color = SyndicColors.InkSubtle,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(vertical = 16.dp)
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 420.dp)
-                    ) {
-                        items(shareCircles, key = { it.id }) { circle ->
-                            val displayName = if (circle.kind == "direct") {
-                                circle.members.firstOrNull { it.id != currentUser?.id }?.displayName
-                                    ?: circle.name
-                            } else {
-                                circle.name
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(SyndicShapes.Field)
-                                    .clickable {
-                                        selectedCircle = circle
-                                        showSharePicker = false
-                                    }
-                                    .padding(vertical = 10.dp, horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                UserAvatar(
-                                    api = api,
-                                    name = displayName,
-                                    avatarUrl = null,
-                                    size = 40.dp
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = displayName,
-                                        color = SyndicColors.PureBlack,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = if (circle.kind == "direct") "Pesan pribadi" else "${circle.memberCount} anggota",
-                                        color = SyndicColors.InkSubtle,
-                                        fontSize = 11.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
-        }
-    }
-}
-
-/** Top bar gelap premium: judul SYNDIC, indikator koneksi, ikon, dan kolom pencarian. */
-@Composable
-private fun SyndicTopBar(
-    modifier: Modifier = Modifier,
-    isOnline: Boolean = true,
-    searchQuery: String? = null,
-    onSearchChange: (String) -> Unit = {},
-    onOpenSettings: () -> Unit
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(SyndicColors.PureBlack)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .height(56.dp)
-                .padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "SYNDIC",
-                color = SyndicColors.PureWhite,
-                fontWeight = FontWeight.Black,
-                fontSize = 20.sp,
-                letterSpacing = 4.sp,
-                modifier = Modifier.weight(1f)
-            )
-            // Indikator konek ulang: hijau = terhubung, merah = terputus.
-            Box(
-                modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(if (isOnline) Color(0xFF22C55E) else Color(0xFFEF4444))
-            )
-            Spacer(modifier = Modifier.width(16.dp))
-            Icon(
-                imageVector = Icons.Outlined.NotificationsNone,
-                contentDescription = "Notifikasi",
-                tint = SyndicColors.PureWhite,
-                modifier = Modifier.size(22.dp)
-            )
-            Spacer(modifier = Modifier.width(18.dp))
-            Icon(
-                imageVector = Icons.Outlined.Settings,
-                contentDescription = "Pengaturan",
-                tint = SyndicColors.PureWhite,
-                modifier = Modifier
-                    .size(22.dp)
-                    .clickable(onClick = onOpenSettings)
-            )
-        }
-
-        // Kolom pencarian dibungkus di dalam topbar (khusus halaman Chats),
-        // sehingga tidak lagi memakan ruang sebagai elemen terpisah di daftar.
-        if (searchQuery != null) {
-            TopBarSearchField(
-                query = searchQuery,
-                onQueryChange = onSearchChange,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
-            )
-        }
-    }
-    com.jetamp.syndicate_app.ui.theme.SyndicDivider(color = Color(0xFF27272A))
-}
-
-/** Kolom pencarian bergaya gelap yang menyatu dengan topbar. */
-@Composable
-private fun TopBarSearchField(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Row(
-        modifier = modifier
-            .height(42.dp)
-            .clip(SyndicShapes.Pill)
-            .background(Color(0xFF18181B))
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = Icons.Default.Search,
-            contentDescription = null,
-            tint = Color(0xFF71717A),
-            modifier = Modifier.size(18.dp)
         )
-        Spacer(modifier = Modifier.width(10.dp))
-        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) {
-                Text(
-                    text = "Cari chat, kontak, atau PIN...",
-                    color = Color(0xFF71717A),
-                    fontSize = 13.sp
-                )
-            }
-            BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                singleLine = true,
-                textStyle = TextStyle(color = SyndicColors.PureWhite, fontSize = 13.sp),
-                cursorBrush = SolidColor(SyndicColors.PureWhite),
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-        if (query.isNotEmpty()) {
-            Spacer(modifier = Modifier.width(8.dp))
-            Icon(
-                imageVector = Icons.Outlined.Close,
-                contentDescription = "Bersihkan pencarian",
-                tint = Color(0xFFA1A1AA),
-                modifier = Modifier
-                    .size(16.dp)
-                    .clickable { onQueryChange("") }
-            )
-        }
-    }
-}
-
-/**
- * Memantau konektivitas jaringan perangkat. Dipakai hanya untuk indikator
- * merah/hijau di topbar — bukan untuk logout, sehingga kehilangan koneksi
- * tidak mengakhiri sesi.
- */
-@Composable
-private fun rememberIsOnline(): Boolean {
-    val context = LocalContext.current
-    var online by remember {
-        mutableStateOf(
-            runCatching {
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-                caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            }.getOrDefault(true)
-        )
-    }
-
-    DisposableEffect(context) {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                online = true
-            }
-
-            override fun onLost(network: Network) {
-                val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-                online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            }
-
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            }
-        }
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        runCatching { cm.registerNetworkCallback(request, callback) }
-        onDispose { runCatching { cm.unregisterNetworkCallback(callback) } }
-    }
-
-    return online
-}
-
-/** Bottom navigation putih dengan indikator pill lembut untuk item aktif. */
-@Composable
-private fun SyndicBottomBar(selectedTab: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
-    val tabs = listOf("Chats", "Kontak", "Momen", "Profil")
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(SyndicColors.PureWhite)
-    ) {
-        com.jetamp.syndicate_app.ui.theme.SyndicDivider()
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            tabs.forEachIndexed { index, label ->
-                val active = selectedTab == index
-                val contentColor = if (active) SyndicColors.PureBlack else SyndicColors.InkSubtle
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(SyndicShapes.Small)
-                        .clickable { onSelect(index) }
-                        .padding(vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(SyndicShapes.Pill)
-                            .background(if (active) SyndicColors.SurfaceElevated else Color.Transparent)
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = when (index) {
-                                0 -> if (active) Icons.AutoMirrored.Filled.Chat else Icons.AutoMirrored.Outlined.Chat
-                                1 -> if (active) Icons.Filled.People else Icons.Outlined.People
-                                2 -> if (active) Icons.Filled.DynamicFeed else Icons.Outlined.DynamicFeed
-                                else -> if (active) Icons.Filled.Person else Icons.Outlined.Person
-                            },
-                            contentDescription = label,
-                            tint = contentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = label,
-                        color = contentColor,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                        fontSize = 10.sp,
-                        letterSpacing = 0.4.sp
-                    )
-                }
-            }
-        }
     }
 }

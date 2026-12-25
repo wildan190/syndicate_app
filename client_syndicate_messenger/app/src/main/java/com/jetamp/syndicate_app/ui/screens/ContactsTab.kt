@@ -36,6 +36,8 @@ import com.jetamp.syndicate_app.data.CircleItem
 import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.draftDirectCircle
+import com.jetamp.syndicate_app.data.findCachedDirectCircle
 import com.jetamp.syndicate_app.ui.components.UserAvatar
 import com.jetamp.syndicate_app.ui.theme.SyndicButton
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
@@ -47,7 +49,6 @@ import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 import com.jetamp.syndicate_app.ui.theme.SyndicTextField
 import com.jetamp.syndicate_app.ui.viewmodel.ContactsViewModel
 import com.jetamp.syndicate_app.ui.viewmodel.ContactsViewModelFactory
-import kotlinx.coroutines.launch
 
 @Composable
 fun ContactsTab(
@@ -55,7 +56,6 @@ fun ContactsTab(
     currentUser: UserProfile,
     onOpenDirectChat: (CircleItem) -> Unit
 ) {
-    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val viewModel: ContactsViewModel = viewModel(
         factory = ContactsViewModelFactory(api)
@@ -417,20 +417,12 @@ fun ContactsTab(
                                     if (selectedContactItem != null) {
                                         selectedContactItem = null
                                     } else if (!isBlocked) {
-                                        // Buka instan bila circle direct sudah dikenal (cache
-                                        // memori yang diisi listCircles/ensureDirectCircle).
-                                        // Hanya lakukan round-trip jaringan saat benar-benar
-                                        // belum ada (chat pertama kali dengan kontak ini).
+                                        // Bila circle direct sudah dikenal, buka langsung.
+                                        // Bila belum, buka ruang "draft": circle baru benar-benar
+                                        // dibuat saat pesan pertama dikirim, sehingga tidak ada
+                                        // chat kosong yang muncul di daftar.
                                         val cached = api.findCachedDirectCircle(peer.id)
-                                        if (cached != null) {
-                                            onOpenDirectChat(cached)
-                                        } else {
-                                            scope.launch {
-                                                api.ensureDirectCircle(peer.id).onSuccess { circle ->
-                                                    onOpenDirectChat(circle)
-                                                }
-                                            }
-                                        }
+                                        onOpenDirectChat(cached ?: draftDirectCircle(peer))
                                     }
                                 }
                             )

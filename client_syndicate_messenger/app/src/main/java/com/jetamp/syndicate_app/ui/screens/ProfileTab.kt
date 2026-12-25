@@ -72,6 +72,12 @@ import com.jetamp.syndicate_app.BuildConfig
 import com.jetamp.syndicate_app.data.ContactUser
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.clearAvatar
+import com.jetamp.syndicate_app.data.downloadAvatarToLocal
+import com.jetamp.syndicate_app.data.listContacts
+import com.jetamp.syndicate_app.data.updatePrivacyExceptions
+import com.jetamp.syndicate_app.data.updateProfile
+import com.jetamp.syndicate_app.data.uploadMedia
 import com.jetamp.syndicate_app.ui.theme.SyndicButton
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider

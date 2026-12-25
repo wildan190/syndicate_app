@@ -6,6 +6,13 @@ import androidx.lifecycle.viewModelScope
 import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.acceptContact
+import com.jetamp.syndicate_app.data.blockContact
+import com.jetamp.syndicate_app.data.deleteContact
+import com.jetamp.syndicate_app.data.listContacts
+import com.jetamp.syndicate_app.data.lookupPin
+import com.jetamp.syndicate_app.data.requestContact
+import com.jetamp.syndicate_app.data.unblockContact
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow

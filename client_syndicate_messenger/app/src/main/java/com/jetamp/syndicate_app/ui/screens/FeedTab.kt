@@ -17,6 +17,10 @@ import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.FeedItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.listContacts
+import com.jetamp.syndicate_app.data.listFeed
+import com.jetamp.syndicate_app.data.publishFeed
+import com.jetamp.syndicate_app.data.toggleFeedLike
 import com.jetamp.syndicate_app.ui.components.FeedCreatorBox
 import com.jetamp.syndicate_app.ui.components.FeedPostCard
 import com.jetamp.syndicate_app.ui.components.FeedShareDialog

@@ -22,6 +22,8 @@ import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.FeedItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.ensureDirectCircle
+import com.jetamp.syndicate_app.data.sendMessage
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicOutlinedButton
