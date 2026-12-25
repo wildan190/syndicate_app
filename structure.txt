@@ -1,0 +1,25 @@
+lib/syndic_core/
+├── events/
+│   ├── envelope.ex            # Builder & validator event envelope
+│   ├── types.ex               # Konstanta event_type & versi
+│   ├── bus.ex                 # Phoenix.PubSub wrapper + typed dispatch
+│   ├── outbox.ex              # Append dalam Ecto.Multi + SKIP LOCKED poller
+│   └── consumer.ex            # Behaviour idempotent consumer + DLQ helper
+├── consumers/
+│   ├── circle_fanout_consumer.ex
+│   ├── ping_priority_consumer.ex
+│   ├── feed_projection_consumer.ex
+│   └── message_retention_consumer.ex
+├── accounts/                  # Command handlers + schemas
+├── profiles/
+├── pin/
+├── circles/                   # Enforce max 30 group members
+├── relay/                     # Ephemeral store-and-forward + PING!!!
+└── feed/
+
+lib/syndic_core_web/
+├── controllers/               # REST commands & queries
+├── plugs/auth_plug.ex
+└── channels/
+    ├── user_socket.ex
+    └── circle_channel.ex

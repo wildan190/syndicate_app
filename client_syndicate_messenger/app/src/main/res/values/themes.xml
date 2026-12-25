@@ -1,0 +1,16 @@
+<resources>
+    <style name="Theme.Syndicate_App" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">#0D0D0D</item>
+        <item name="android:statusBarColor">#09090B</item>
+        <item name="android:navigationBarColor">#09090B</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+
+    <!-- Theme khusus Jetpack SplashScreen API (Kompatibel Android 12+ API 31 dan Android 11 API 30) -->
+    <style name="Theme.App.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#0D0D0D</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_inset</item>
+        <item name="postSplashScreenTheme">@style/Theme.Syndicate_App</item>
+    </style>
+</resources>
