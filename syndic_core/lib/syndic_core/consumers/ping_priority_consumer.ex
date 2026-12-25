@@ -29,12 +29,17 @@ defmodule SyndicCore.Consumers.PingPriorityConsumer do
 
   @impl SyndicCore.Events.Consumer
   def handle_event(%Envelope{payload: payload}) do
-    circle_id = field(payload, "circle_id", :circle_id)
+    room_type = field(payload, "room_type", :room_type)
+    room_id = field(payload, "room_id", :room_id) || field(payload, "circle_id", :circle_id)
     sender_pin = field(payload, "sender_pin", :sender_pin)
 
-    SyndicCoreWeb.Endpoint.broadcast!("circle:#{circle_id}", "ping_received", %{
+    topic = SyndicCore.Rooms.topic(%{type: room_type || "circle", id: room_id})
+
+    SyndicCoreWeb.Endpoint.broadcast!(topic, "ping_received", %{
       message_id: field(payload, "message_id", :message_id),
-      circle_id: circle_id,
+      room_type: room_type || "circle",
+      room_id: room_id,
+      circle_id: room_id,
       sender_id: field(payload, "sender_id", :sender_id),
       sender_pin: sender_pin,
       sender_name: field(payload, "sender_name", :sender_name),
@@ -42,7 +47,7 @@ defmodule SyndicCore.Consumers.PingPriorityConsumer do
       inserted_at: field(payload, "inserted_at", :inserted_at)
     })
 
-    Logger.info("[PING!!!] Priority push hook triggered for circle=#{circle_id} by pin=#{sender_pin}")
+    Logger.info("[PING!!!] Priority push hook triggered for room=#{topic} by pin=#{sender_pin}")
     :ok
   end
 

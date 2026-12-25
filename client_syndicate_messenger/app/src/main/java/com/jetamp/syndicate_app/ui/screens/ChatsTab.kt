@@ -45,6 +45,7 @@ import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
 import com.jetamp.syndicate_app.data.draftDirectCircle
 import com.jetamp.syndicate_app.data.findCachedDirectCircle
+import com.jetamp.syndicate_app.data.roomType
 import com.jetamp.syndicate_app.ui.components.SwipeableCircleRow
 import com.jetamp.syndicate_app.ui.components.SyndicLuxuryChatBackground
 import com.jetamp.syndicate_app.ui.components.UserAvatar
@@ -521,7 +522,7 @@ fun ChatPreviewCard(
         circle.members.firstOrNull { it.id != currentUser.id }
     }
     val messages = remember(circle.id) {
-        api.localStore.getMessages(circle.id).takeLast(6).map { msg ->
+        api.localStore.getMessages(circle.roomType(), circle.id).takeLast(6).map { msg ->
             val plainBody = if (msg.body.startsWith("[E2EE:v1]")) {
                 com.jetamp.syndicate_app.data.SyndicCrypt.decryptE2EE(msg.body, circle.id)
             } else {

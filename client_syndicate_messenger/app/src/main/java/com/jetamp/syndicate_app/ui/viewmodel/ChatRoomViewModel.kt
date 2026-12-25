@@ -7,13 +7,14 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.jetamp.syndicate_app.BuildConfig
 import com.jetamp.syndicate_app.data.CircleItem
 import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.ContactUser
 import com.jetamp.syndicate_app.data.MessageItem
+import com.jetamp.syndicate_app.data.PeerProfileUpdate
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.SyndicCrypt
+import com.jetamp.syndicate_app.data.SyndicMicAvailability
 import com.jetamp.syndicate_app.data.SyndicVoiceCrypto
 import com.jetamp.syndicate_app.data.SyndicVoiceRecorder
 import com.jetamp.syndicate_app.data.UserProfile
@@ -28,6 +29,8 @@ import com.jetamp.syndicate_app.data.listCircles
 import com.jetamp.syndicate_app.data.listContacts
 import com.jetamp.syndicate_app.data.listMessages
 import com.jetamp.syndicate_app.data.presignVoiceUpload
+import com.jetamp.syndicate_app.data.resolveDirectPeerUser
+import com.jetamp.syndicate_app.data.roomType
 import com.jetamp.syndicate_app.data.sendMediaMessage
 import com.jetamp.syndicate_app.data.sendMessage
 import com.jetamp.syndicate_app.data.sendPing
@@ -44,7 +47,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -58,6 +60,8 @@ data class ChatRoomUiState(
     val showAddMember: Boolean = false,
     val acceptedContacts: List<ContactItem> = emptyList(),
     val peerUser: ContactUser? = null,
+    /** Update realtime peer (presence/last seen/foto/nama) per userId. */
+    val peerUpdates: Map<String, PeerProfileUpdate> = emptyMap(),
     val replyingTo: MessageItem? = null,
     val pingFlash: Boolean = false,
     val isLoading: Boolean = false,
@@ -82,8 +86,11 @@ class ChatRoomViewModel(
     private var activeCircleId: String = circle.id
     private val circleId: String get() = activeCircleId
 
+    /** Jenis ruang: "direct" (chat pribadi) atau "circle" (chat grup). */
+    private val roomType: String get() = circle.roomType()
+
     private fun getLocalDecryptedMessages(circleId: String): List<MessageItem> {
-        val raw = api.localStore.getMessages(circleId)
+        val raw = api.localStore.getMessages(roomType, circleId)
         return raw.map { msg ->
             if (msg.body.startsWith("[E2EE:v1]")) {
                 msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
@@ -107,12 +114,24 @@ class ChatRoomViewModel(
     private var recorder: com.jetamp.syndicate_app.data.SyndicVoiceRecorder? = null
     private var recordTickerJob: kotlinx.coroutines.Job? = null
 
+    // Ruang chat hanya boleh memicu polling, ACK delivered/read, dan WebSocket
+    // saat benar-benar sedang ditampilkan. ViewModel dipertahankan Android per
+    // circle id, jadi tanpa gerbang ini ruang yang sudah ditinggalkan tetap
+    // mengirim read receipt (tampak "sudah dibaca" padahal belum dibuka).
+    @Volatile
+    private var isScreenVisible: Boolean = false
+    private var pollTickCount: Int = 0
+
     // Debounced & Sampled Flow streams for high-performance network batching
     private val typingSignalFlow = MutableSharedFlow<Boolean>(
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     private val readAckFlow = MutableSharedFlow<String>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    private val deliveredAckFlow = MutableSharedFlow<String>(
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
@@ -126,6 +145,32 @@ class ChatRoomViewModel(
             startWebSocket()
         }
         setupDebouncedFlows()
+    }
+
+    /**
+     * Dipanggil layar saat ruang chat muncul / menghilang. Saat tidak terlihat,
+     * polling & WebSocket dihentikan sehingga tidak ada read receipt palsu dan
+     * tidak ada beban jaringan dari ruang yang sudah ditinggalkan pengguna.
+     */
+    fun setRoomVisible(visible: Boolean) {
+        if (isScreenVisible == visible) return
+        isScreenVisible = visible
+        if (visible) {
+            if (!isDraft) {
+                viewModelScope.launch { loadMessages() }
+                startPolling()
+                startWebSocket()
+            }
+        } else {
+            stopRealtime()
+        }
+    }
+
+    private fun stopRealtime() {
+        pollingJob?.cancel()
+        pollingJob = null
+        wsManager?.disconnect()
+        wsManager = null
     }
 
     /**
@@ -144,8 +189,10 @@ class ChatRoomViewModel(
             onSuccess = { real ->
                 activeCircleId = real.id
                 isDraft = false
-                startPolling()
-                startWebSocket()
+                if (isScreenVisible) {
+                    startPolling()
+                    startWebSocket()
+                }
                 true
             },
             onFailure = { err ->
@@ -166,19 +213,44 @@ class ChatRoomViewModel(
 
         viewModelScope.launch(Dispatchers.IO) {
             readAckFlow
-                .sample(500)
                 .collect { msgId ->
                     api.ackMessage(msgId, "read")
                 }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            deliveredAckFlow.collect { msgId ->
+                api.ackMessage(msgId, "delivered")
+            }
         }
     }
 
     private fun startWebSocket() {
         wsManager?.disconnect()
         wsManager = api.connectCircleWebSocket(
+            roomType = roomType,
             circleId = circleId,
             currentUserId = currentUser.id,
             onNewMessage = { viewModelScope.launch { loadMessages() } },
+            onMessageAcked = { messageId, deliveredAt, readAt ->
+                val message = _uiState.value.messages.firstOrNull {
+                    it.id == messageId && it.senderId == currentUser.id
+                }
+                if (message != null) {
+                    val updated = message.copy(
+                        deliveredAt = deliveredAt ?: message.deliveredAt,
+                        readAt = readAt ?: message.readAt
+                    )
+                    _uiState.update { state ->
+                        state.copy(
+                            messages = state.messages.map { if (it.id == messageId) updated else it }
+                        )
+                    }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        api.localStore.updateMessageAcknowledgement(messageId, deliveredAt, readAt)
+                    }
+                }
+            },
             onMessageDeleted = { messageId ->
                 viewModelScope.launch {
                     withContext(Dispatchers.IO) {
@@ -199,21 +271,75 @@ class ChatRoomViewModel(
                     }
                 }
             },
-            onPresenceUpdated = { userId, presence ->
+            onPresenceUpdated = { userId, presence, lastSeenAt ->
                 // Perbarui status peer secara realtime; server sudah menyaring
                 // berdasarkan setelan privacy sehingga nilai ini aman ditampilkan.
                 if (userId != currentUser.id) {
-                    _uiState.update { state ->
-                        val peer = state.peerUser
-                        if (peer != null && peer.id == userId) {
-                            state.copy(peerUser = peer.copy(presence = presence))
-                        } else {
-                            state
-                        }
-                    }
+                    applyPeerUpdate(
+                        PeerProfileUpdate(
+                            userId = userId,
+                            presence = presence,
+                            lastSeenAt = lastSeenAt
+                        )
+                    )
                 }
+            },
+            onProfileUpdated = { update ->
+                // Peer mengganti foto/nama/status profil: terapkan segera agar UI
+                // tidak menampilkan data basi (mis. display picture lama).
+                if (update.userId != currentUser.id) applyPeerUpdate(update)
             }
         )
+    }
+
+    /**
+     * Menggabungkan update realtime (WS) ke peta [ChatRoomUiState.peerUpdates]
+     * lalu menerapkannya ke [ChatRoomUiState.peerUser]. Snapshot server (anggota
+     * circle / kontak) tidak boleh menimpa nilai realtime ini lagi — pemetaan
+     * ini diterapkan ulang setiap kali snapshot baru masuk (lihat [applyPeerSnapshot]).
+     */
+    private fun applyPeerUpdate(update: PeerProfileUpdate) {
+        _uiState.update { state ->
+            val updates = mergePeerUpdate(state.peerUpdates, update)
+            val peer = state.peerUser
+            if (peer != null && peer.id == update.userId) {
+                state.copy(peerUpdates = updates, peerUser = applyUpdate(peer, update))
+            } else {
+                state.copy(peerUpdates = updates)
+            }
+        }
+    }
+
+    private fun mergePeerUpdate(
+        existing: Map<String, PeerProfileUpdate>,
+        update: PeerProfileUpdate
+    ): Map<String, PeerProfileUpdate> {
+        val prev = existing[update.userId]
+        val merged = if (prev == null) update else PeerProfileUpdate(
+            userId = update.userId,
+            displayName = update.displayName ?: prev.displayName,
+            avatarUrl = update.avatarUrl ?: prev.avatarUrl,
+            presence = update.presence ?: prev.presence,
+            lastSeenAt = update.lastSeenAt ?: prev.lastSeenAt
+        )
+        return existing + (update.userId to merged)
+    }
+
+    private fun applyUpdate(peer: ContactUser, update: PeerProfileUpdate): ContactUser = peer.copy(
+        displayName = update.displayName?.takeIf { it.isNotBlank() } ?: peer.displayName,
+        avatarUrl = update.avatarUrl ?: peer.avatarUrl,
+        presence = update.presence ?: peer.presence,
+        lastSeenAt = update.lastSeenAt ?: peer.lastSeenAt
+    )
+
+    /** Snapshot baru peer + update realtime yang sudah terkumpul -> peer final. */
+    private fun applyPeerSnapshot(
+        snapshot: ContactUser?,
+        updates: Map<String, PeerProfileUpdate>
+    ): ContactUser? {
+        if (snapshot == null) return null
+        val update = updates[snapshot.id] ?: return snapshot
+        return applyUpdate(snapshot, update)
     }
 
     override fun onCleared() {
@@ -229,46 +355,73 @@ class ChatRoomViewModel(
     }
 
     private fun resolvePeerUser() {
+        val localPeer = resolveDirectPeerUser(
+            circle = circle,
+            currentUserId = currentUser.id,
+            contacts = emptyList(),
+            messages = _uiState.value.messages
+        )
+        if (localPeer != null) {
+            _uiState.update { it.copy(peerUser = localPeer) }
+        }
+
         viewModelScope.launch {
-            val peerFromCircle = circle.members.firstOrNull { it.id != currentUser.id && it.displayName.isNotBlank() }
-            if (peerFromCircle != null) {
-                _uiState.update { it.copy(peerUser = peerFromCircle) }
-            }
-
-            api.listContacts().onSuccess { contacts ->
-                val accepted = contacts.filter { it.status == "accepted" }
-                val matchedContact = accepted.firstOrNull { c ->
-                    val peer = if (c.requester.id == currentUser.id) c.recipient else c.requester
-                    peer.id != currentUser.id && (
-                        circle.kind == "direct" && (
-                            circle.name.equals(peer.displayName, ignoreCase = true) ||
-                            circle.name.contains(peer.pin, ignoreCase = true)
-                        )
-                    )
-                }
-                val peer = matchedContact?.let { c ->
-                    if (c.requester.id == currentUser.id) c.recipient else c.requester
-                } ?: peerFromCircle ?: run {
-                    val otherSenderId = _uiState.value.messages.firstOrNull { it.senderId != currentUser.id }?.senderId
-                    if (otherSenderId != null) {
-                        ContactUser(id = otherSenderId, pin = "", displayName = circle.name.takeIf { it != currentUser.displayName } ?: "Chat", presence = "offline")
-                    } else {
-                        null
-                    }
-                }
-
-                val safePeer = if (peer?.id == currentUser.id) null else peer
-                _uiState.update { it.copy(acceptedContacts = accepted, peerUser = safePeer) }
+            val accepted = api.listContacts()
+                .getOrElse { emptyList() }
+                .filter { it.status == "accepted" }
+            _uiState.update { state ->
+                val resolvedPeer = resolveDirectPeerUser(
+                    circle = circle,
+                    currentUserId = currentUser.id,
+                    contacts = accepted,
+                    messages = state.messages
+                )
+                val mergedPeer = applyPeerSnapshot(resolvedPeer ?: state.peerUser, state.peerUpdates)
+                state.copy(
+                    acceptedContacts = accepted,
+                    peerUser = mergedPeer ?: state.peerUser
+                )
             }
         }
     }
 
     private fun startPolling() {
         pollingJob?.cancel()
+        pollTickCount = 0
         pollingJob = viewModelScope.launch {
             while (true) {
                 delay(15000)
+                // Snapshot kontak juga ikut diperbarui secara berkala (setiap ~60 dtk)
+                // agar perubahan foto profil / nama / last seen peer terlihat meski
+                // event realtime WebSocket luput (mis. socket sempat putus).
+                pollTickCount += 1
+                if (pollTickCount % 4 == 0) refreshContactsSnapshot()
                 loadMessages()
+            }
+        }
+    }
+
+    /** Ambil ulang daftar kontak accepted lalu gabungkan dengan update realtime. */
+    private fun refreshContactsSnapshot() {
+        viewModelScope.launch {
+            val accepted = api.listContacts()
+                .getOrElse { emptyList() }
+                .filter { it.status == "accepted" }
+            _uiState.update { state ->
+                val peerSnapshot = resolveDirectPeerUser(
+                    circle = circle,
+                    currentUserId = currentUser.id,
+                    contacts = accepted,
+                    messages = state.messages
+                )
+                val mergedPeer = applyPeerSnapshot(
+                    peerSnapshot ?: state.peerUser,
+                    state.peerUpdates
+                )
+                state.copy(
+                    acceptedContacts = accepted,
+                    peerUser = mergedPeer ?: state.peerUser
+                )
             }
         }
     }
@@ -294,7 +447,7 @@ class ChatRoomViewModel(
             _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
             return
         }
-        api.listMessages(circleId).onSuccess { list ->
+        api.listMessages(roomType, circleId).onSuccess { list ->
             if (api.isCircleDeleted(circleId)) {
                 _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
                 return@onSuccess
@@ -317,17 +470,48 @@ class ChatRoomViewModel(
             val prevLastPing = _uiState.value.messages.lastOrNull { it.kind == "ping" && it.senderId != currentUser.id }?.id
             val newLastPing = decryptedList.lastOrNull { it.kind == "ping" && it.senderId != currentUser.id }?.id
             val shouldFlash = newLastPing != null && newLastPing != prevLastPing && _uiState.value.messages.isNotEmpty()
+            val currentState = _uiState.value
+            val resolvedPeer = resolveDirectPeerUser(
+                circle = circle,
+                currentUserId = currentUser.id,
+                contacts = currentState.acceptedContacts,
+                messages = decryptedList
+            )
+            // Update realtime (WS) selalu menang atas snapshot agar perubahan
+            // presence/last seen/foto tidak "kembali" ke data basi setiap poll.
+            val mergedPeer = applyPeerSnapshot(
+                resolvedPeer ?: currentState.peerUser,
+                currentState.peerUpdates
+            )
 
-            if (decryptedList != _uiState.value.messages || shouldFlash) {
-                _uiState.update { it.copy(messages = decryptedList, pingFlash = shouldFlash) }
+            if (decryptedList != currentState.messages ||
+                shouldFlash ||
+                (mergedPeer != null && mergedPeer != currentState.peerUser)
+            ) {
+                _uiState.update {
+                    it.copy(
+                        messages = decryptedList,
+                        pingFlash = shouldFlash,
+                        peerUser = mergedPeer ?: it.peerUser
+                    )
+                }
             }
 
-            val unread = decryptedList.filter { it.senderId != currentUser.id && it.readAt == null }
-            if (unread.isNotEmpty()) {
+            // Read/delivered receipt hanya boleh dikirim saat ruang chat benar-benar
+            // terlihat pengguna; kalau tidak, pengirim melihat centang biru palsu.
+            val incoming = decryptedList.filter { it.senderId != currentUser.id }
+            val unread = incoming.filter { it.readAt == null }
+            val readAckIds = if (currentUser.readReceiptsEnabled) unread.mapTo(mutableSetOf()) { it.id } else emptySet()
+            if (isScreenVisible) {
+                incoming.filter { it.deliveredAt == null }.forEach { msg ->
+                    if (msg.id !in readAckIds) deliveredAckFlow.tryEmit(msg.id)
+                }
+            }
+            if (unread.isNotEmpty() && isScreenVisible) {
                 // Tandai sudah dibaca secara lokal agar badge "belum dibaca" tetap akurat
                 // meski laporan dibaca ke server dimatikan.
                 withContext(Dispatchers.IO) {
-                    api.localStore.markIncomingMessagesReadLocal(circleId, currentUser.id)
+                    api.localStore.markIncomingMessagesReadLocal(roomType, circleId, currentUser.id)
                 }
                 // Kirim laporan dibaca ke server hanya bila fitur read receipt diaktifkan.
                 if (currentUser.readReceiptsEnabled) {
@@ -396,8 +580,10 @@ class ChatRoomViewModel(
         wsManager?.disconnect()
         activeCircleId = recoveredCircle.id
         isDraft = false
-        startPolling()
-        startWebSocket()
+        if (isScreenVisible) {
+            startPolling()
+            startWebSocket()
+        }
 
         val recoveredMessage = tempMessage.copy(circleId = recoveredCircle.id)
         withContext(Dispatchers.IO) {
@@ -407,6 +593,7 @@ class ChatRoomViewModel(
         refreshMessagesLocal()
 
         return api.sendMessage(
+            roomType,
             recoveredCircle.id,
             SyndicCrypt.encryptE2EE(text, recoveredCircle.id)
         ).fold(
@@ -465,6 +652,7 @@ class ChatRoomViewModel(
             val tempId = "opt_text_${System.currentTimeMillis()}"
             val tempMessage = MessageItem(
                 id = tempId,
+                roomType = roomType,
                 circleId = circleId,
                 senderId = currentUser.id,
                 kind = "text",
@@ -485,7 +673,7 @@ class ChatRoomViewModel(
             }
             refreshMessagesLocal()
 
-            api.sendMessage(circleId, e2eePayload)
+                api.sendMessage(roomType, circleId, e2eePayload)
                 .onSuccess {
                     withContext(Dispatchers.IO) {
                         api.localStore.deleteMessageLocal(tempId)
@@ -536,13 +724,13 @@ class ChatRoomViewModel(
      */
     private suspend fun autoRecoverFailedMessages() {
         val failed = withContext(Dispatchers.IO) {
-            api.localStore.getMessages(circleId).filter { it.deliveredAt == "failed" }
+            api.localStore.getMessages(roomType, circleId).filter { it.deliveredAt == "failed" }
         }
         if (failed.isNotEmpty()) {
             var anyRecovered = false
             failed.forEach { msg ->
                 val payload = SyndicCrypt.encryptE2EE(msg.body, circleId)
-                api.sendMessage(circleId, payload).onSuccess {
+                api.sendMessage(roomType, circleId, payload).onSuccess {
                     withContext(Dispatchers.IO) { api.localStore.deleteMessageLocal(msg.id) }
                     anyRecovered = true
                 }
@@ -554,25 +742,27 @@ class ChatRoomViewModel(
         }
     }
 
-    /**
-     * Ubah error menjadi catatan status yang ramah. Kegagalan jaringan murni
-     * (mis. "Unable to resolve host ...") hanya ditampilkan di build DEBUG untuk
-     * kebutuhan diagnosis; di build RILIS disembunyikan karena status koneksi
-     * sudah diwakili indikator merah/hijau di topbar. Error non-jaringan (mis.
-     * respons HTTP dari server) tetap ditampilkan apa adanya di semua build.
-     */
+    /** Hindari menampilkan detail jaringan internal seperti hostname dan URL ke pengguna. */
     private fun friendlyNote(err: Throwable): String? {
-        val msg = err.message.orEmpty()
-        val isNetwork = err is java.net.UnknownHostException ||
-            err is java.net.ConnectException ||
-            err is java.net.SocketTimeoutException ||
-            msg.contains("Unable to resolve", ignoreCase = true) ||
-            msg.contains("Failed to connect", ignoreCase = true) ||
-            msg.contains("Unable to", ignoreCase = true) ||
-            msg.contains("timeout", ignoreCase = true) ||
-            msg.contains("timed out", ignoreCase = true)
+        val causes = generateSequence(err) { it.cause }.toList()
+        val messages = causes.mapNotNull { it.message?.takeIf(String::isNotBlank) }
+        val msg = messages.firstOrNull().orEmpty()
+        val fullMessage = messages.joinToString(" ")
+        val isNetwork = causes.any {
+            it is java.net.UnknownHostException ||
+                it is java.net.ConnectException ||
+                it is java.net.SocketTimeoutException
+        } || listOf(
+            "unable to resolve host",
+            "no address associated with hostname",
+            "failed to connect",
+            "network is unreachable",
+            "temporary failure in name resolution",
+            "timed out",
+            "timeout"
+        ).any { fullMessage.contains(it, ignoreCase = true) }
         return when {
-            isNetwork -> if (BuildConfig.DEBUG) msg.ifBlank { null } else null
+            isNetwork -> "Koneksi ke server bermasalah. Periksa jaringan Anda dan coba lagi."
             else -> msg.ifBlank { null }
         }
     }
@@ -581,7 +771,7 @@ class ChatRoomViewModel(
         viewModelScope.launch {
             val e2eePayload = SyndicCrypt.encryptE2EE(message.body, circleId)
 
-            api.sendMessage(circleId, e2eePayload)
+            api.sendMessage(roomType, circleId, e2eePayload)
                 .onSuccess {
                     withContext(Dispatchers.IO) {
                         api.localStore.deleteMessageLocal(message.id)
@@ -598,7 +788,7 @@ class ChatRoomViewModel(
         viewModelScope.launch {
             if (!ensureCircleReady()) return@launch
             onPingSent()
-            api.sendPing(circleId)
+            api.sendPing(roomType, circleId)
                 .onSuccess { loadMessages() }
                 .onFailure { err -> _uiState.update { it.copy(statusNote = friendlyNote(err)) } }
         }
@@ -631,12 +821,29 @@ class ChatRoomViewModel(
     // Voice note: rekam, kirim (E2EE + presigned upload), batal
     // ------------------------------------------------------------------
 
+    /** Tampilkan peringatan bila mikrofon sedang dipakai (info dari Android). */
+    fun warnIfMicInUse(): Boolean {
+        SyndicMicAvailability.micInUseReason(api.appContext)?.let { reason ->
+            _uiState.update { it.copy(statusNote = reason) }
+            return true
+        }
+        return false
+    }
+
     /** Mulai merekam voice note (izin RECORD_AUDIO harus diminta UI lebih dulu). */
     fun startVoiceRecording() {
         if (_uiState.value.isRecording) return
+        // Peringatan VN: tolak merekam bila mic sedang dipakai proses lain
+        // (panggilan telepon, mode komunikasi suara, sesi rekaman aktif).
+        if (warnIfMicInUse()) return
         val rec = SyndicVoiceRecorder(api.appContext)
         if (!runCatching { rec.start() }.getOrDefault(false)) {
-            _uiState.update { it.copy(statusNote = "Tidak bisa merekam audio.") }
+            _uiState.update {
+                it.copy(
+                    statusNote =
+                        "Tidak bisa merekam voice note. Mic mungkin sedang dipakai aplikasi lain."
+                )
+            }
             return
         }
         recorder = rec
@@ -689,6 +896,7 @@ class ChatRoomViewModel(
             val label = "Pesan Suara (${formatVoiceDuration(result.durationMs)})"
             val tempMessage = MessageItem(
                 id = tempId,
+                roomType = roomType,
                 circleId = circleId,
                 senderId = currentUser.id,
                 kind = "voice",
@@ -712,6 +920,7 @@ class ChatRoomViewModel(
                 val slot = api.presignVoiceUpload(result.mimeType).getOrThrow()
                 api.uploadEncryptedBlob(slot.uploadUrl, encrypted.bytes).getOrThrow()
                 api.sendVoiceMessage(
+                    roomType = roomType,
                     circleId = circleId,
                     storageKey = slot.storageKey,
                     aesKeyBase64 = encrypted.keyBase64,
@@ -728,7 +937,8 @@ class ChatRoomViewModel(
                 }
                 loadMessages()
             }.onFailure { err ->
-                _uiState.update { it.copy(statusNote = "Gagal kirim voice note: ${err.message}") }
+                val note = friendlyNote(err) ?: "Gagal mengirim voice note. Coba lagi."
+                _uiState.update { it.copy(statusNote = "Gagal mengirim voice note: $note") }
             }
         }
     }
@@ -743,6 +953,7 @@ class ChatRoomViewModel(
             val tempId = "opt_${System.currentTimeMillis()}"
             val tempMessage = MessageItem(
                 id = tempId,
+                roomType = roomType,
                 circleId = circleId,
                 senderId = currentUser.id,
                 kind = "media",
@@ -770,7 +981,7 @@ class ChatRoomViewModel(
                 if (tempId in cancelledOptIds) {
                     return@runCatching
                 }
-                api.sendMediaMessage(circleId, uploaded, cachedFile.absolutePath).getOrThrow()
+                api.sendMediaMessage(roomType, circleId, uploaded, cachedFile.absolutePath).getOrThrow()
             }.onSuccess {
                 if (tempId !in cancelledOptIds) {
                     withContext(Dispatchers.IO) {
@@ -780,7 +991,8 @@ class ChatRoomViewModel(
                 }
             }.onFailure { err ->
                 if (tempId !in cancelledOptIds) {
-                    _uiState.update { it.copy(statusNote = "Upload gagal: ${err.message}") }
+                    val note = friendlyNote(err) ?: "Gagal mengunggah lampiran. Coba lagi."
+                    _uiState.update { it.copy(statusNote = note) }
                 }
             }
         }
@@ -809,6 +1021,7 @@ class ChatRoomViewModel(
 
             val tempMessage = MessageItem(
                 id = tempId,
+                roomType = roomType,
                 circleId = circleId,
                 senderId = currentUser.id,
                 kind = "media",
@@ -856,7 +1069,7 @@ class ChatRoomViewModel(
                 withContext(Dispatchers.IO) {
                     api.localStore.deleteMessageLocal(tempId)
                 }
-                api.sendMediaMessage(circleId, uploaded, primaryLocalPath.orEmpty())
+                api.sendMediaMessage(roomType, circleId, uploaded, primaryLocalPath.orEmpty())
                     .onSuccess { loadMessages() }
                     .onFailure { err -> _uiState.update { it.copy(statusNote = friendlyNote(err)) } }
             }
@@ -875,6 +1088,7 @@ class ChatRoomViewModel(
             val fileName = file.name
             val tempMessage = MessageItem(
                 id = tempId,
+                roomType = roomType,
                 circleId = circleId,
                 senderId = currentUser.id,
                 kind = "media",
@@ -897,14 +1111,15 @@ class ChatRoomViewModel(
 
             runCatching {
                 val uploaded = api.uploadMedia(file, fileName, mimeType).getOrThrow()
-                api.sendMediaMessage(circleId, uploaded, file.absolutePath).getOrThrow()
+                api.sendMediaMessage(roomType, circleId, uploaded, file.absolutePath).getOrThrow()
             }.onSuccess {
                 withContext(Dispatchers.IO) {
                     api.localStore.deleteMessageLocal(tempId)
                 }
                 loadMessages()
             }.onFailure { err ->
-                _uiState.update { it.copy(statusNote = "Upload gagal: ${err.message}") }
+                val note = friendlyNote(err) ?: "Gagal mengunggah foto. Coba lagi."
+                _uiState.update { it.copy(statusNote = note) }
             }
         }
     }

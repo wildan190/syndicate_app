@@ -26,7 +26,8 @@ defmodule SyndicCore.Profiles do
             display_name: updated.display_name,
             bio_status: updated.bio_status,
             avatar_url: updated.avatar_url,
-            presence: updated.presence
+            presence: updated.presence,
+            last_seen_at: updated.last_seen_at || updated.updated_at
           }
         }
       end)
@@ -42,7 +43,8 @@ defmodule SyndicCore.Profiles do
             payload: %{
               user_id: updated.id,
               pin: updated.pin,
-              presence: updated.presence
+              presence: updated.presence,
+              last_seen_at: updated.last_seen_at || updated.updated_at
             }
           }
         end)

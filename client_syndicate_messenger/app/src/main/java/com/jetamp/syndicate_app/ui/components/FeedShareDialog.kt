@@ -23,6 +23,7 @@ import com.jetamp.syndicate_app.data.FeedItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
 import com.jetamp.syndicate_app.data.ensureDirectCircle
+import com.jetamp.syndicate_app.data.roomType
 import com.jetamp.syndicate_app.data.sendMessage
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
@@ -108,7 +109,7 @@ fun FeedShareDialog(
                                             .onSuccess { circle ->
                                                 val sharedText =
                                                     "Dibagikan dari ${post.authorDisplayName} (${post.authorPin}):\n\"${post.content}\""
-                                                api.sendMessage(circle.id, sharedText)
+                                                api.sendMessage(circle.roomType(), circle.id, sharedText)
                                                 onDismiss()
                                                 onOpenDirectChat(circle)
                                             }

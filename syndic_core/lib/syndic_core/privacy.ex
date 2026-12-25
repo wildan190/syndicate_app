@@ -15,6 +15,7 @@ defmodule SyndicCore.Privacy do
 
   alias SyndicCore.Repo
   alias SyndicCore.Accounts.{User, PrivacyException}
+  alias SyndicCore.Circles.CircleMember
   alias SyndicCore.Pin
   alias SyndicCore.Pin.Contact
 
@@ -74,7 +75,14 @@ defmodule SyndicCore.Privacy do
       pin: target.pin,
       display_name: target.display_name,
       avatar_url: target.avatar_url,
-      presence: if(visible?(target, viewer, "presence"), do: target.presence, else: "offline"),
+      # Presence efektif memperhitungkan koneksi socket hidup: tanpa koneksi,
+      # pengguna selalu tampak offline (status manual busy/away/brb hanya
+      # berlaku selama online).
+      presence:
+        if(visible?(target, viewer, "presence"),
+          do: SyndicCore.PresenceTracker.effective_presence(target),
+          else: "offline"
+        ),
       bio_status: if(visible?(target, viewer, "bio"), do: target.bio_status, else: nil),
       last_seen_at:
         if(visible?(target, viewer, "last_seen"), do: target.last_seen_at || target.updated_at, else: nil)
@@ -117,6 +125,43 @@ defmodule SyndicCore.Privacy do
         where: e.user_id == ^user_id and e.field == ^field,
         select: e.excluded_user_id
     )
+  end
+
+  @doc """
+  Daftar ID pengguna yang layak menerima update profil (nama/avatar/presence)
+  milik `target`: kontak accepted + sesama anggota circle (grup) + lawan bicara
+  chat direct. Payload yang dikirim tetap disaring per pemirsa lewat `public_user/2`.
+  """
+  def profile_audience(%User{id: user_id}) do
+    co_members =
+      Repo.all(
+        from m in CircleMember,
+          join: mine in subquery(
+            from cm in CircleMember,
+              where: cm.user_id == ^user_id,
+              select: %{circle_id: cm.circle_id}
+          ),
+          on: mine.circle_id == m.circle_id,
+          where: m.user_id != ^user_id,
+          select: m.user_id
+      )
+
+    direct_peers =
+      Repo.all(
+        from d in SyndicCore.Directs.DirectChat,
+          where: d.user_a_id == ^user_id or d.user_b_id == ^user_id,
+          select:
+            fragment(
+              "CASE WHEN ? = ? THEN ? ELSE ? END",
+              d.user_a_id,
+              ^user_id,
+              d.user_b_id,
+              d.user_a_id
+            )
+      )
+
+    (Pin.accepted_contact_ids(user_id) ++ co_members ++ direct_peers)
+    |> Enum.uniq()
   end
 
   @doc "Mengganti seluruh daftar pengecualian untuk satu field."

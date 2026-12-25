@@ -1,6 +1,10 @@
 defmodule SyndicCore.Circles do
   @moduledoc """
-  Circles (1-on-1 & Group chat rooms) enforcing a strict max of 30 members.
+  Circles = chat GRUP dengan batas ketat 30 anggota.
+
+  Chat 2 orang BUKAN circle: percakapan pribadi hidup di `SyndicCore.Directs`
+  (tabel `direct_chats`), sehingga istilah "circle" di seluruh produk selalu
+  berarti grup.
   """
 
   import Ecto.Query
@@ -15,14 +19,13 @@ defmodule SyndicCore.Circles do
   def max_circle_members, do: @max_circle_members
 
   def create_circle(%User{} = owner, attrs) do
-    kind = Map.get(attrs, "kind", "group")
-    max_members = if kind == "direct", do: 2, else: @max_circle_members
+    kind = "group"
 
     circle_attrs =
       attrs
       |> Map.put("owner_id", owner.id)
       |> Map.put("kind", kind)
-      |> Map.put("max_members", max_members)
+      |> Map.put("max_members", @max_circle_members)
 
     now = DateTime.utc_now()
 
@@ -149,72 +152,6 @@ defmodule SyndicCore.Circles do
 
   def get_circle(circle_id), do: Repo.get(Circle, circle_id)
 
-  def find_or_create_direct_circle(%User{} = actor, target_user_id) do
-    cond do
-      actor.id == target_user_id ->
-        {:error, :cannot_chat_with_self}
-
-      is_nil(Repo.get(User, target_user_id)) ->
-        {:error, :not_found}
-
-      true ->
-        existing =
-          from(c in Circle,
-            join: m1 in CircleMember,
-            on: m1.circle_id == c.id and m1.user_id == ^actor.id,
-            join: m2 in CircleMember,
-            on: m2.circle_id == c.id and m2.user_id == ^target_user_id,
-            where: c.kind == "direct",
-            limit: 1,
-            preload: [:members]
-          )
-          |> Repo.one()
-
-        case existing do
-          %Circle{} = circle ->
-            {:ok, circle}
-
-          nil ->
-            target = Repo.get!(User, target_user_id)
-            now = DateTime.utc_now()
-
-            result =
-              Multi.new()
-              |> Multi.insert(
-                :circle,
-                Circle.changeset(%Circle{}, %{
-                  name: target.display_name,
-                  kind: "direct",
-                  owner_id: actor.id,
-                  max_members: 2
-                })
-              )
-              |> Multi.insert(:m1, fn %{circle: c} ->
-                CircleMember.changeset(%CircleMember{}, %{
-                  circle_id: c.id,
-                  user_id: actor.id,
-                  role: "owner",
-                  joined_at: now
-                })
-              end)
-              |> Multi.insert(:m2, fn %{circle: c} ->
-                CircleMember.changeset(%CircleMember{}, %{
-                  circle_id: c.id,
-                  user_id: target.id,
-                  role: "member",
-                  joined_at: now
-                })
-              end)
-              |> Repo.transaction()
-
-            case result do
-              {:ok, %{circle: c}} -> {:ok, Repo.preload(c, :members)}
-              {:error, _step, reason, _} -> {:error, reason}
-            end
-        end
-    end
-  end
-
   def delete_circle(%User{} = actor, circle_id) do
     case Repo.get(Circle, circle_id) do
       nil ->
@@ -226,7 +163,10 @@ defmodule SyndicCore.Circles do
         else
           Repo.transaction(fn ->
             Repo.delete_all(from m in CircleMember, where: m.circle_id == ^circle.id)
-            Repo.delete_all(from m in SyndicCore.Relay.Message, where: m.circle_id == ^circle.id)
+            Repo.delete_all(
+              from m in SyndicCore.Relay.Message,
+                where: m.room_type == "circle" and m.room_id == ^circle.id
+            )
             Repo.delete(circle)
           end)
           {:ok, circle}

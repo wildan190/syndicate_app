@@ -1,29 +1,28 @@
 defmodule SyndicCoreWeb.RelayController do
   use SyndicCoreWeb, :controller
 
-  alias SyndicCore.Relay
+  alias SyndicCore.{Relay, Rooms}
   alias SyndicCoreWeb.ErrorJSON
 
+  # Pesan direct & circle berbagi alur yang sama; hanya prefiks path yang beda:
+  # /api/circles/:id/... (grup) vs /api/directs/:id/... (chat 2 orang).
+
   def index(conn, %{"circle_id" => circle_id}) do
-    case Relay.list_pending_messages(conn.assigns.current_user, circle_id) do
-      {:ok, messages} ->
-        json(conn, %{
-          messages:
-            Enum.map(messages, fn m ->
-              %{
-                id: m.id,
-                circle_id: m.circle_id,
-                sender_id: m.sender_id,
-                kind: m.kind,
-                body: m.body,
-                metadata: m.metadata,
-                delivered_at: m.delivered_at,
-                read_at: m.read_at,
-                expires_at: m.expires_at,
-                inserted_at: m.inserted_at
-              }
-            end)
-        })
+    render_messages(conn, Rooms.resolve("circle", circle_id, conn.assigns.current_user))
+  end
+
+  def index(conn, %{"direct_id" => direct_id}) do
+    render_messages(conn, Rooms.resolve("direct", direct_id, conn.assigns.current_user))
+  end
+
+  defp render_messages(conn, resolved) do
+    case resolved do
+      {:ok, room} ->
+        {:ok, messages} = Relay.list_pending_messages(conn.assigns.current_user, room)
+        json(conn, %{messages: Enum.map(messages, &message_json/1)})
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "room_not_found"})
 
       {:error, :forbidden} ->
         conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
@@ -31,45 +30,60 @@ defmodule SyndicCoreWeb.RelayController do
   end
 
   def send_message(conn, %{"circle_id" => circle_id} = params) do
-    case Relay.send_message(conn.assigns.current_user, circle_id, params) do
-      {:ok, msg} ->
-        conn
-        |> put_status(:created)
-        |> json(%{
-          message: %{
-            id: msg.id,
-            circle_id: msg.circle_id,
-            sender_id: msg.sender_id,
-            kind: msg.kind,
-            body: msg.body,
-            metadata: msg.metadata,
-            expires_at: msg.expires_at,
-            inserted_at: msg.inserted_at
-          }
-        })
+    dispatch_send(conn, "circle", circle_id, params)
+  end
+
+  def send_message(conn, %{"direct_id" => direct_id} = params) do
+    dispatch_send(conn, "direct", direct_id, params)
+  end
+
+  defp dispatch_send(conn, room_type, room_id, params) do
+    case Rooms.resolve(room_type, room_id, conn.assigns.current_user) do
+      {:ok, room} ->
+        case Relay.send_message(conn.assigns.current_user, room, params) do
+          {:ok, msg} ->
+            conn
+            |> put_status(:created)
+            |> json(%{message: message_json(msg)})
+
+          {:error, :forbidden} ->
+            conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
+
+          {:error, %Ecto.Changeset{} = changeset} ->
+            conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
+        end
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "room_not_found"})
 
       {:error, :forbidden} ->
         conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
-
-      {:error, %Ecto.Changeset{} = changeset} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
     end
   end
 
   def ping(conn, %{"circle_id" => circle_id}) do
-    case Relay.dispatch_ping(conn.assigns.current_user, circle_id) do
-      {:ok, msg} ->
-        conn
-        |> put_status(:created)
-        |> json(%{
-          ping: %{
-            id: msg.id,
-            circle_id: msg.circle_id,
-            sender_id: msg.sender_id,
-            body: msg.body,
-            inserted_at: msg.inserted_at
-          }
-        })
+    dispatch_ping(conn, "circle", circle_id)
+  end
+
+  def ping(conn, %{"direct_id" => direct_id}) do
+    dispatch_ping(conn, "direct", direct_id)
+  end
+
+  defp dispatch_ping(conn, room_type, room_id) do
+    case Rooms.resolve(room_type, room_id, conn.assigns.current_user) do
+      {:ok, room} ->
+        case Relay.dispatch_ping(conn.assigns.current_user, room) do
+          {:ok, msg} ->
+            conn
+            |> put_status(:created)
+            |> json(%{ping: %{id: msg.id, room_type: msg.room_type, room_id: msg.room_id, sender_id: msg.sender_id, body: msg.body, inserted_at: msg.inserted_at}})
+
+          {:error, :forbidden} ->
+            conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
+        end
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "room_not_found"})
 
       {:error, :forbidden} ->
         conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
@@ -81,13 +95,7 @@ defmodule SyndicCoreWeb.RelayController do
 
     case Relay.ack_message(conn.assigns.current_user, message_id, ack_type) do
       {:ok, msg} ->
-        json(conn, %{
-          message: %{
-            id: msg.id,
-            delivered_at: msg.delivered_at,
-            read_at: msg.read_at
-          }
-        })
+        json(conn, %{message: %{id: msg.id, delivered_at: msg.delivered_at, read_at: msg.read_at}})
 
       {:error, :not_found} ->
         conn |> put_status(:not_found) |> json(%{error: "message_not_found"})
@@ -108,5 +116,22 @@ defmodule SyndicCoreWeb.RelayController do
       {:error, :forbidden} ->
         conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
     end
+  end
+
+  defp message_json(m) do
+    %{
+      id: m.id,
+      room_type: m.room_type,
+      room_id: m.room_id,
+      circle_id: m.room_id,
+      sender_id: m.sender_id,
+      kind: m.kind,
+      body: m.body,
+      metadata: m.metadata,
+      delivered_at: m.delivered_at,
+      read_at: m.read_at,
+      expires_at: m.expires_at,
+      inserted_at: m.inserted_at
+    }
   end
 end

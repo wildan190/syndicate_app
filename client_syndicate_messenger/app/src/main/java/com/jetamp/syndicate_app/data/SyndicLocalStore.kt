@@ -12,7 +12,7 @@ import java.io.File
  * Local SQLite storage + on-device media cache (optimized like WhatsApp: plaintext local storage for maximum scroll & query performance, transit encryption over WSS/TLS).
  */
 class SyndicLocalStore(private val context: Context) :
-    SQLiteOpenHelper(context, "syndic_local.db", null, 5) {
+    SQLiteOpenHelper(context, "syndic_local.db", null, 7) {
 
     val mediaCacheDir: File by lazy {
         File(context.filesDir, "media_cache").apply { if (!exists()) mkdirs() }
@@ -38,6 +38,7 @@ class SyndicLocalStore(private val context: Context) :
             """
             CREATE TABLE messages (
                 id TEXT PRIMARY KEY,
+                room_type TEXT NOT NULL DEFAULT 'circle',
                 circle_id TEXT NOT NULL,
                 sender_id TEXT NOT NULL,
                 kind TEXT NOT NULL,
@@ -58,7 +59,41 @@ class SyndicLocalStore(private val context: Context) :
             )
             """.trimIndent()
         )
-        db.execSQL("CREATE INDEX idx_messages_circle ON messages(circle_id, inserted_at)")
+        db.execSQL("CREATE INDEX idx_messages_circle ON messages(room_type, circle_id, inserted_at)")
+
+        // Snapshot anggota circle (khususnya peer chat direct) agar daftar chat bisa
+        // menampilkan NAMA lawan bicara, bukan nama circle yang disimpan server.
+        db.execSQL(
+            """
+            CREATE TABLE circle_members (
+                circle_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                pin TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                presence TEXT NOT NULL DEFAULT 'offline',
+                avatar_url TEXT,
+                last_seen_at TEXT,
+                PRIMARY KEY (circle_id, user_id)
+            )
+            """.trimIndent()
+        )
+
+        // Chat pribadi 2 orang: terpisah dari circles (domain server /api/directs).
+        db.execSQL(
+            """
+            CREATE TABLE directs (
+                room_id TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                peer_pin TEXT NOT NULL DEFAULT '',
+                peer_name TEXT NOT NULL DEFAULT '',
+                peer_presence TEXT NOT NULL DEFAULT 'offline',
+                peer_avatar_url TEXT,
+                peer_last_seen_at TEXT,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (room_id, peer_id)
+            )
+            """.trimIndent()
+        )
 
         db.execSQL(
             """
@@ -127,6 +162,71 @@ class SyndicLocalStore(private val context: Context) :
             db.execSQL("ALTER TABLE messages ADD COLUMN iv TEXT")
             db.execSQL("ALTER TABLE messages ADD COLUMN voice_storage_key TEXT")
         }
+        if (oldVersion < 6) {
+            // Snapshot anggota circle: sumber nama lawan bicara untuk chat direct
+            // (nama circle di server mengikuti siapa pembuatnya, jadi tidak bisa
+            // diandalkan sebagai nama peer di kedua sisi).
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS circle_members (
+                    circle_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    pin TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    presence TEXT NOT NULL DEFAULT 'offline',
+                    avatar_url TEXT,
+                    last_seen_at TEXT,
+                    PRIMARY KEY (circle_id, user_id)
+                )
+                """.trimIndent()
+            )
+        }
+        if (oldVersion < 7) {
+            // Pemisahan domain: circle = grup saja; chat 2 orang pindah ke
+            // direct chats (tabel `directs`) baik di server maupun lokal.
+            db.execSQL("ALTER TABLE messages ADD COLUMN room_type TEXT NOT NULL DEFAULT 'circle'")
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS directs (
+                    room_id TEXT NOT NULL,
+                    peer_id TEXT NOT NULL,
+                    peer_pin TEXT NOT NULL DEFAULT '',
+                    peer_name TEXT NOT NULL DEFAULT '',
+                    peer_presence TEXT NOT NULL DEFAULT 'offline',
+                    peer_avatar_url TEXT,
+                    peer_last_seen_at TEXT,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (room_id, peer_id)
+                )
+                """.trimIndent()
+            )
+            // Pindahkan baris circles kind='direct' (beserta anggotanya) ke directs.
+            // Kedua anggota disimpan agar peer dapat dipilih relatif terhadap user
+            // yang sedang login saat dibaca kembali.
+            db.execSQL(
+                """
+                INSERT OR REPLACE INTO directs (
+                    room_id, peer_id, peer_pin, peer_name, peer_presence,
+                    peer_avatar_url, peer_last_seen_at, updated_at
+                )
+                SELECT c.id, m.user_id, m.pin, m.display_name,
+                       COALESCE(m.presence, 'offline'), m.avatar_url, m.last_seen_at,
+                       c.updated_at
+                FROM circles c
+                JOIN circle_members m ON m.circle_id = c.id
+                WHERE c.kind = 'direct'
+                """.trimIndent()
+            )
+            // Pesan lama milik direct kini berlabel room_type 'direct'.
+            db.execSQL(
+                """
+                UPDATE messages SET room_type = 'direct'
+                WHERE circle_id IN (SELECT id FROM circles WHERE kind = 'direct')
+                """.trimIndent()
+            )
+            db.execSQL("DELETE FROM circle_members WHERE circle_id IN (SELECT id FROM circles WHERE kind = 'direct')")
+            db.execSQL("DELETE FROM circles WHERE kind = 'direct'")
+        }
     }
 
     fun upsertCircles(circles: List<CircleItem>) {
@@ -148,6 +248,7 @@ class SyndicLocalStore(private val context: Context) :
                     put("updated_at", now)
                 }
                 db.insertWithOnConflict("circles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                replaceMembers(db, c.id, c.members)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -174,8 +275,9 @@ class SyndicLocalStore(private val context: Context) :
                 }
             }
             stale.forEach { id ->
-                db.delete("messages", "circle_id = ?", arrayOf(id))
+                db.delete("messages", "room_type = 'circle' AND circle_id = ?", arrayOf(id))
                 db.delete("hidden_messages", "circle_id = ?", arrayOf(id))
+                db.delete("circle_members", "circle_id = ?", arrayOf(id))
                 db.delete("circles", "id = ?", arrayOf(id))
             }
             circles.forEach { c ->
@@ -192,6 +294,7 @@ class SyndicLocalStore(private val context: Context) :
                     put("updated_at", now)
                 }
                 db.insertWithOnConflict("circles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                replaceMembers(db, c.id, c.members)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -206,7 +309,9 @@ class SyndicLocalStore(private val context: Context) :
         try {
             db.delete("messages", null, null)
             db.delete("hidden_messages", null, null)
+            db.delete("circle_members", null, null)
             db.delete("circles", null, null)
+            db.delete("directs", null, null)
             db.delete("feed_cache", null, null)
             db.setTransactionSuccessful()
         } finally {
@@ -216,7 +321,9 @@ class SyndicLocalStore(private val context: Context) :
 
     fun getCircles(): List<CircleItem> {
         val list = mutableListOf<CircleItem>()
-        readableDatabase.rawQuery(
+        val db = readableDatabase
+        val membersByCircle = loadMembers(db)
+        db.rawQuery(
             """
             SELECT id, name, kind, owner_id, max_members, member_count, is_pinned, is_archived
             FROM circles
@@ -225,21 +332,145 @@ class SyndicLocalStore(private val context: Context) :
             null
         ).use { cur ->
             while (cur.moveToNext()) {
+                val circleId = cur.getString(0)
                 list.add(
                     CircleItem(
-                        id = cur.getString(0),
+                        id = circleId,
                         name = cur.getString(1),
                         kind = cur.getString(2),
                         ownerId = cur.getString(3),
                         maxMembers = cur.getInt(4),
                         memberCount = cur.getInt(5),
                         isPinned = cur.getInt(6) == 1,
-                        isArchived = cur.getInt(7) == 1
+                        isArchived = cur.getInt(7) == 1,
+                        members = membersByCircle[circleId].orEmpty()
                     )
                 )
             }
         }
         return list
+    }
+
+    // ---------------- Direct chats (chat pribadi, terpisah dari circles) ----
+
+    /**
+     * Sinkronkan daftar direct chat dengan server: upsert lalu hapus baris lokal
+     * yang tidak lagi ada di server. Peer disimpan per room; bila payload server
+     * tidak menyertakan peer, baris lama dipertahankan.
+     */
+    fun syncDirects(directs: List<CircleItem>) {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        val keepIds = directs.map { it.id }.toSet()
+        db.beginTransaction()
+        try {
+            val stale = mutableListOf<String>()
+            db.rawQuery("SELECT DISTINCT room_id FROM directs", null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    if (id !in keepIds) stale.add(id)
+                }
+            }
+            stale.forEach { id ->
+                db.delete("messages", "room_type = 'direct' AND circle_id = ?", arrayOf(id))
+                db.delete("hidden_messages", "circle_id = ?", arrayOf(id))
+                db.delete("directs", "room_id = ?", arrayOf(id))
+            }
+            directs.forEach { upsertDirect(db, it, now) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Simpan satu direct chat (dipakai saat memastikan room baru via /api/directs). */
+    fun upsertDirectRoom(direct: CircleItem) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            upsertDirect(db, direct, System.currentTimeMillis())
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun upsertDirect(db: SQLiteDatabase, direct: CircleItem, now: Long) {
+        // Peer direct: satu-satunya member selain diri sendiri (bila ada).
+        val peers = direct.members.filter { it.id.isNotBlank() }
+        if (peers.isEmpty()) return // jangan hapus nama peer yang sudah tersimpan
+        db.delete("directs", "room_id = ?", arrayOf(direct.id))
+        peers.forEach { peer ->
+            val cv = ContentValues().apply {
+                put("room_id", direct.id)
+                put("peer_id", peer.id)
+                put("peer_pin", peer.pin)
+                put("peer_name", peer.displayName)
+                put("peer_presence", peer.presence)
+                put("peer_avatar_url", peer.avatarUrl)
+                put("peer_last_seen_at", peer.lastSeenAt)
+                put("updated_at", now)
+            }
+            db.insertWithOnConflict("directs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    fun deleteDirectLocal(roomId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("messages", "room_type = 'direct' AND circle_id = ?", arrayOf(roomId))
+            db.delete("hidden_messages", "circle_id = ?", arrayOf(roomId))
+            db.delete("directs", "room_id = ?", arrayOf(roomId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Seluruh ruang percakapan untuk daftar chat: circle (GRUP) + direct chat
+     * (2 orang). Direct dipetakan ke CircleItem(kind="direct") dengan `members`
+     * berisi lawan bicara relatif terhadap user yang sedang login.
+     */
+    fun getRooms(currentUserId: String): List<CircleItem> {
+        val groups = getCircles()
+        val directs = mutableListOf<CircleItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT room_id, peer_id, peer_pin, peer_name, peer_presence,
+                   peer_avatar_url, peer_last_seen_at, updated_at
+            FROM directs
+            ORDER BY updated_at DESC
+            """.trimIndent(),
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val roomId = cur.getString(0)
+                val peerId = cur.getString(1)
+                if (peerId == currentUserId) continue // baris diri sendiri: bukan peer
+                val peer = ContactUser(
+                    id = peerId,
+                    pin = cur.getString(2).orEmpty(),
+                    displayName = cur.getString(3).orEmpty(),
+                    presence = cur.getString(4) ?: "offline",
+                    avatarUrl = cur.getString(5)?.takeIf { it.isNotEmpty() && it != "null" },
+                    lastSeenAt = cur.getString(6)?.takeIf { it.isNotEmpty() && it != "null" }
+                )
+                directs.add(
+                    CircleItem(
+                        id = roomId,
+                        name = peer.displayName.ifBlank { "Chat Pribadi" },
+                        kind = "direct",
+                        ownerId = "",
+                        maxMembers = 2,
+                        memberCount = 2,
+                        members = listOf(peer)
+                    )
+                )
+            }
+        }
+        return groups + directs
     }
 
     fun setCirclePinned(circleId: String, pinned: Boolean) {
@@ -256,8 +487,9 @@ class SyndicLocalStore(private val context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.delete("messages", "circle_id = ?", arrayOf(circleId))
+            db.delete("messages", "room_type = 'circle' AND circle_id = ?", arrayOf(circleId))
             db.delete("hidden_messages", "circle_id = ?", arrayOf(circleId))
+            db.delete("circle_members", "circle_id = ?", arrayOf(circleId))
             db.delete("circles", "id = ?", arrayOf(circleId))
             db.setTransactionSuccessful()
         } finally {
@@ -303,8 +535,10 @@ class SyndicLocalStore(private val context: Context) :
                 // Pertahankan status baca lokal bila server belum menandainya,
                 // agar badge "belum dibaca" tidak muncul kembali setelah re-fetch.
                 val existingReadAt = m.readAt ?: getReadAtForMessage(db, m.id)
+                val existingDeliveredAt = m.deliveredAt ?: getDeliveredAtForMessage(db, m.id)
                 val cv = ContentValues().apply {
                     put("id", m.id)
+                    put("room_type", m.roomType)
                     put("circle_id", m.circleId)
                     put("sender_id", m.senderId)
                     put("kind", m.kind)
@@ -315,7 +549,7 @@ class SyndicLocalStore(private val context: Context) :
                     put("file_name", m.fileName)
                     put("size_bytes", m.sizeBytes)
                     put("local_path", existingLocalPath)
-                    put("delivered_at", m.deliveredAt)
+                    put("delivered_at", existingDeliveredAt)
                     put("read_at", existingReadAt)
                     put("inserted_at", m.insertedAt)
                     put("duration_ms", m.durationMs)
@@ -331,7 +565,7 @@ class SyndicLocalStore(private val context: Context) :
         }
     }
 
-    fun getMessages(circleId: String, limit: Int = 50, offset: Int = 0): List<MessageItem> {
+    fun getMessages(roomType: String, circleId: String, limit: Int = 50, offset: Int = 0): List<MessageItem> {
         val list = mutableListOf<MessageItem>()
         readableDatabase.rawQuery(
             """
@@ -339,15 +573,18 @@ class SyndicLocalStore(private val context: Context) :
                    file_name, size_bytes, local_path, delivered_at, read_at, inserted_at,
                    duration_ms, waveform, iv, voice_storage_key
             FROM (
-                SELECT * FROM messages WHERE circle_id = ? ORDER BY inserted_at DESC LIMIT ? OFFSET ?
+                SELECT * FROM messages
+                WHERE room_type = ? AND circle_id = ?
+                ORDER BY inserted_at DESC LIMIT ? OFFSET ?
             ) ORDER BY inserted_at ASC
             """.trimIndent(),
-            arrayOf(circleId, limit.toString(), offset.toString())
+            arrayOf(roomType, circleId, limit.toString(), offset.toString())
         ).use { cur ->
             while (cur.moveToNext()) {
                 list.add(
                     MessageItem(
                         id = cur.getString(0),
+                        roomType = roomType,
                         circleId = cur.getString(1),
                         senderId = cur.getString(2),
                         kind = cur.getString(3),
@@ -467,6 +704,53 @@ class SyndicLocalStore(private val context: Context) :
         return null
     }
 
+    /**
+     * Timpa snapshot anggota circle. Bila [members] kosong (endpoint server tidak
+     * menyertakan detail anggota), baris lama dipertahankan supaya nama peer untuk
+     * chat direct tidak hilang dari cache lokal.
+     */
+    private fun replaceMembers(db: SQLiteDatabase, circleId: String, members: List<ContactUser>) {
+        if (members.isEmpty()) return
+        db.delete("circle_members", "circle_id = ?", arrayOf(circleId))
+        members.filter { it.id.isNotBlank() }.forEach { m ->
+            val cv = ContentValues().apply {
+                put("circle_id", circleId)
+                put("user_id", m.id)
+                put("pin", m.pin)
+                put("display_name", m.displayName)
+                put("presence", m.presence)
+                put("avatar_url", m.avatarUrl)
+                put("last_seen_at", m.lastSeenAt)
+            }
+            db.insertWithOnConflict("circle_members", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    private fun loadMembers(db: SQLiteDatabase): Map<String, List<ContactUser>> {
+        val result = mutableMapOf<String, MutableList<ContactUser>>()
+        db.rawQuery(
+            """
+            SELECT circle_id, user_id, pin, display_name, presence, avatar_url, last_seen_at
+            FROM circle_members
+            """.trimIndent(),
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val circleId = cur.getString(0)
+                val member = ContactUser(
+                    id = cur.getString(1),
+                    pin = cur.getString(2).orEmpty(),
+                    displayName = cur.getString(3).orEmpty(),
+                    presence = cur.getString(4) ?: "offline",
+                    avatarUrl = cur.getString(5)?.takeIf { it.isNotEmpty() && it != "null" },
+                    lastSeenAt = cur.getString(6)?.takeIf { it.isNotEmpty() && it != "null" }
+                )
+                result.getOrPut(circleId) { mutableListOf() }.add(member)
+            }
+        }
+        return result
+    }
+
     private fun getCircleFlags(db: SQLiteDatabase, circleId: String): Pair<Boolean, Boolean> {
         db.rawQuery("SELECT is_pinned, is_archived FROM circles WHERE id = ?", arrayOf(circleId)).use { c ->
             if (c.moveToFirst()) return (c.getInt(0) == 1) to (c.getInt(1) == 1)
@@ -488,18 +772,34 @@ class SyndicLocalStore(private val context: Context) :
         return null
     }
 
+    private fun getDeliveredAtForMessage(db: SQLiteDatabase, messageId: String): String? {
+        db.rawQuery("SELECT delivered_at FROM messages WHERE id = ?", arrayOf(messageId)).use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return null
+    }
+
+    fun updateMessageAcknowledgement(messageId: String, deliveredAt: String?, readAt: String?) {
+        val values = ContentValues()
+        deliveredAt?.let { values.put("delivered_at", it) }
+        readAt?.let { values.put("read_at", it) }
+        if (values.size() > 0) {
+            writableDatabase.update("messages", values, "id = ?", arrayOf(messageId))
+        }
+    }
+
     /**
      * Menandai pesan masuk pada sebuah circle sebagai sudah dibaca (lokal saja).
      * Dipakai agar badge "belum dibaca" tetap akurat walau laporan dibaca (read receipt)
      * dimatikan oleh pengguna.
      */
-    fun markIncomingMessagesReadLocal(circleId: String, currentUserId: String) {
+    fun markIncomingMessagesReadLocal(roomType: String, circleId: String, currentUserId: String) {
         val cv = ContentValues().apply { put("read_at", java.time.Instant.now().toString()) }
         writableDatabase.update(
             "messages",
             cv,
-            "circle_id = ? AND sender_id != ? AND read_at IS NULL",
-            arrayOf(circleId, currentUserId)
+            "room_type = ? AND circle_id = ? AND sender_id != ? AND read_at IS NULL",
+            arrayOf(roomType, circleId, currentUserId)
         )
     }
 }

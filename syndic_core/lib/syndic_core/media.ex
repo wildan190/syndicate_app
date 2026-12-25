@@ -44,11 +44,13 @@ defmodule SyndicCore.Media do
        -> `{ storage_key, upload_url, method: "PUT", expires_in }`
        Klien mengenkripsi byte audio, lalu `PUT upload_url` (body = ciphertext, header
        `Content-Type: application/octet-stream`).
-    2. `POST /api/circles/:circle_id/messages` dengan `kind = "voice"` + metadata di atas.
+    * Kedua langkah pesan memakai path sesuai jenis ruang:
+      `POST /api/circles/:circle_id/messages` (grup) atau
+      `POST /api/directs/:direct_id/messages` (chat 2 orang).
 
     Untuk memutar pesan masuk:
     1. `POST /api/media/presign/download { "storage_key": "..." }`
-       -> `{ download_url, expires_in }` (hanya untuk anggota circle terkait).
+       -> `{ download_url, expires_in }` (hanya untuk peserta ruang terkait).
     2. Klien `GET download_url`, lalu dekripsi dengan `media_key` + `iv`.
 
   ## 5. Enkripsi transport
@@ -61,7 +63,6 @@ defmodule SyndicCore.Media do
   import Ecto.Query
 
   alias SyndicCore.Repo
-  alias SyndicCore.Circles
   alias SyndicCore.Relay.Message
   alias SyndicCore.Storage.S3Client
 
@@ -90,8 +91,9 @@ defmodule SyndicCore.Media do
   end
 
   @doc """
-  Menandatangani URL unduh untuk `storage_key`, hanya bila `user` adalah anggota
-  circle yang memuat pesan voice dengan `storage_key` tersebut.
+  Menandatangani URL unduh untuk `storage_key`, hanya bila `user` adalah peserta
+  ruang (circle/grup atau direct chat) yang memuat pesan voice dengan storage_key
+  tersebut.
   """
   def presign_download(%{id: _user_id} = user, storage_key) when is_binary(storage_key) do
     if can_access?(user, storage_key) do
@@ -112,17 +114,18 @@ defmodule SyndicCore.Media do
   # ---------------------------------------------------------------------------
 
   defp can_access?(%{id: user_id}, storage_key) do
-    circle_id =
+    message =
       from(m in Message,
         where: fragment("?->>'storage_key' = ?", m.metadata, ^storage_key),
-        select: m.circle_id,
+        select: %{room_type: m.room_type, room_id: m.room_id},
         limit: 1
       )
       |> Repo.one()
 
-    case circle_id do
+    case message do
       nil -> false
-      cid -> Circles.member?(cid, user_id)
+      %{room_type: room_type, room_id: room_id} ->
+        SyndicCore.Rooms.member_of?(room_type, room_id, user_id)
     end
   end
 

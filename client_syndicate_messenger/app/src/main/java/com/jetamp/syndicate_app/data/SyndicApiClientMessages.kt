@@ -1,34 +1,26 @@
 package com.jetamp.syndicate_app.data
 
-import android.annotation.SuppressLint
-import android.content.Context
-import android.os.Build
-import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.ConnectionPool
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.io.File
-import java.util.UUID
-import java.util.concurrent.TimeUnit
 
-internal suspend fun SyndicApiClient.listMessages(circleId: String): Result<List<MessageItem>> =
+internal suspend fun SyndicApiClient.listMessages(
+    roomType: String,
+    circleId: String
+): Result<List<MessageItem>> =
     withContext(Dispatchers.IO) {
         runCatching {
-            val respJson = getJson("/api/circles/$circleId/messages")
+            val path = "${roomPathPrefix(roomType)}/$circleId/messages"
+            val respJson = getJson(path)
             val arr = respJson.getJSONArray("messages")
             val remote = List(arr.length()) { i ->
                 val m = arr.getJSONObject(i)
                 val meta = m.optJSONObject("metadata")
                 MessageItem(
                     id = m.getString("id"),
-                    circleId = m.getString("circle_id"),
+                    roomType = m.optString("room_type", roomType).ifEmpty { roomType },
+                    circleId = m.optString("room_id", m.optString("circle_id", circleId)).ifEmpty { circleId },
                     senderId = m.getString("sender_id"),
                     kind = m.getString("kind"),
                     body = m.optString("body", ""),
@@ -51,30 +43,35 @@ internal suspend fun SyndicApiClient.listMessages(circleId: String): Result<List
                     emptyList()
                 } else {
                     localStore.upsertMessages(remote)
-                    localStore.getMessages(circleId)
+                    localStore.getMessages(roomType, circleId)
                 }
             }
         }
     }
 
-internal suspend fun SyndicApiClient.sendMessage(circleId: String, body: String): Result<Unit> =
+internal suspend fun SyndicApiClient.sendMessage(
+    roomType: String,
+    circleId: String,
+    body: String
+): Result<Unit> =
     withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply {
                 put("kind", "text")
                 put("body", body)
             }
-            postJson("/api/circles/$circleId/messages", payload, authenticated = true)
+            postJson("${roomPathPrefix(roomType)}/$circleId/messages", payload, authenticated = true)
             Unit
         }
     }
 
-internal suspend fun SyndicApiClient.sendPing(circleId: String): Result<Unit> = withContext(Dispatchers.IO) {
-    runCatching {
-        postJson("/api/circles/$circleId/ping", JSONObject(), authenticated = true)
-        Unit
+internal suspend fun SyndicApiClient.sendPing(roomType: String, circleId: String): Result<Unit> =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            postJson("${roomPathPrefix(roomType)}/$circleId/ping", JSONObject(), authenticated = true)
+            Unit
+        }
     }
-}
 
 internal suspend fun SyndicApiClient.ackMessage(messageId: String, ackType: String = "read"): Result<Unit> =
     withContext(Dispatchers.IO) {

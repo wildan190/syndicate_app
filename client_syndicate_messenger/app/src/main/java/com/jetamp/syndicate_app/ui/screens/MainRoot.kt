@@ -80,6 +80,7 @@ import com.jetamp.syndicate_app.data.cachedProfile
 import com.jetamp.syndicate_app.data.clearSession
 import com.jetamp.syndicate_app.data.getProfile
 import com.jetamp.syndicate_app.data.listCircles
+import com.jetamp.syndicate_app.data.SyndicPresenceSocket
 import com.jetamp.syndicate_app.ui.components.UserAvatar
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
@@ -214,6 +215,17 @@ fun MainRoot(
     // agar saat offline aplikasi masih tahu siapa user yang sedang login.
     LaunchedEffect(currentUser) {
         currentUser?.let { api.cacheProfile(it) }
+    }
+
+    // Socket kehadiran app-level: selama user login, satu websocket tetap hidup
+    // sehingga server menandai user ONLINE dan user lain melihat statusnya
+    // berubah realtime tanpa harus membuka ruang chat tertentu.
+    val presenceSocket = remember { SyndicPresenceSocket(api) }
+    DisposableEffect(Unit) {
+        onDispose { presenceSocket.stop() }
+    }
+    LaunchedEffect(currentUser?.id) {
+        if (currentUser != null) presenceSocket.start() else presenceSocket.stop()
     }
 
     // Tangani gambar yang dibagikan dari galeri: salin ke cache lokal dulu (agar

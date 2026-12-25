@@ -16,6 +16,8 @@ defmodule SyndicCore.Application do
       SyndicCore.Consumers.FeedProjectionConsumer,
       SyndicCore.Consumers.MessageRetentionConsumer,
       SyndicCore.Consumers.AuditConsumer,
+      # Socket presence (online/offline & last seen realtime)
+      SyndicCore.PresenceTracker,
       # Transactional Outbox Relay
       SyndicCore.Events.Outbox,
       # Phoenix Endpoint

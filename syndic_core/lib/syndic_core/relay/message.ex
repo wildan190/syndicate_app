@@ -8,7 +8,11 @@ defmodule SyndicCore.Relay.Message do
   @valid_kinds ~w(text ping media voice)
 
   schema "messages" do
-    belongs_to :circle, SyndicCore.Circles.Circle
+    # Ruang percakapan: "circle" (grup) atau "direct" (chat 2 orang).
+    # Kolom fisik tetap `circle_id` demi kompatibilitas migrasi; nilainya adalah
+    # id room terkait (circles.id atau direct_chats.id).
+    field :room_type, :string, default: "circle"
+    field :room_id, :binary_id, source: :circle_id
     belongs_to :sender, SyndicCore.Accounts.User
     field :kind, :string, default: "text"
     field :body, :string
@@ -23,7 +27,8 @@ defmodule SyndicCore.Relay.Message do
   def changeset(message, attrs) do
     message
     |> cast(attrs, [
-      :circle_id,
+      :room_type,
+      :room_id,
       :sender_id,
       :kind,
       :body,
@@ -32,7 +37,8 @@ defmodule SyndicCore.Relay.Message do
       :read_at,
       :expires_at
     ])
-    |> validate_required([:circle_id, :sender_id, :kind])
+    |> validate_required([:room_type, :room_id, :sender_id, :kind])
+    |> validate_inclusion(:room_type, ~w(circle direct))
     |> validate_inclusion(:kind, @valid_kinds)
   end
 end

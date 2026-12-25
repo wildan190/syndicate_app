@@ -36,17 +36,24 @@ defmodule SyndicCoreWeb.Router do
     post "/contacts/:id/block", PinController, :block
     post "/contacts/:id/unblock", PinController, :unblock
 
-    # Circles (max 30 members)
+    # Circles = chat GRUP (maks 30 anggota). Chat 2 orang memakai /api/directs.
     get "/circles", CircleController, :index
     post "/circles", CircleController, :create
-    post "/circles/direct", CircleController, :direct
     post "/circles/:circle_id/members", CircleController, :add_member
     delete "/circles/:circle_id", CircleController, :delete
 
-    # Ephemeral Relay & PING!!!
+    # Direct chats (percakapan 2 orang, terpisah dari circles)
+    get "/directs", DirectsController, :index
+    post "/directs", DirectsController, :create
+    delete "/directs/:id", DirectsController, :delete
+
+    # Ephemeral Relay & PING!!! (grup lewat /circles, pribadi lewat /directs)
     get "/circles/:circle_id/messages", RelayController, :index
     post "/circles/:circle_id/messages", RelayController, :send_message
     post "/circles/:circle_id/ping", RelayController, :ping
+    get "/directs/:direct_id/messages", RelayController, :index
+    post "/directs/:direct_id/messages", RelayController, :send_message
+    post "/directs/:direct_id/ping", RelayController, :ping
     post "/messages/:message_id/ack", RelayController, :ack
     delete "/messages/:message_id", RelayController, :delete
 

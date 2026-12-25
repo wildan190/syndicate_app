@@ -51,8 +51,9 @@ internal suspend fun SyndicApiClient.uploadEncryptedBlob(uploadUrl: String, byte
         }
     }
 
-/** Mengirim metadata voice note (kind = "voice") ke circle. Byte audio tidak ikut. */
+/** Mengirim metadata voice note (kind = "voice") ke ruang chat. Byte audio tidak ikut. */
 internal suspend fun SyndicApiClient.sendVoiceMessage(
+    roomType: String,
     circleId: String,
     storageKey: String,
     aesKeyBase64: String,
@@ -79,11 +80,12 @@ internal suspend fun SyndicApiClient.sendVoiceMessage(
                 put("mime_type", mimeType)
             })
         }
-        val respJson = postJson("/api/circles/$circleId/messages", payload, authenticated = true)
+        val respJson = postJson("${roomPathPrefix(roomType)}/$circleId/messages", payload, authenticated = true)
         val m = respJson.getJSONObject("message")
         val item = MessageItem(
             id = m.getString("id"),
-            circleId = circleId,
+            roomType = m.optString("room_type", roomType).ifEmpty { roomType },
+            circleId = m.optString("room_id", m.optString("circle_id", circleId)).ifEmpty { circleId },
             senderId = m.getString("sender_id"),
             kind = "voice",
             body = label,

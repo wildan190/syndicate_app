@@ -5,7 +5,7 @@ defmodule SyndicCore.Circles.Circle do
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
 
-  @valid_kinds ~w(direct group)
+  @valid_kinds ~w(group)
 
   schema "circles" do
     field :name, :string

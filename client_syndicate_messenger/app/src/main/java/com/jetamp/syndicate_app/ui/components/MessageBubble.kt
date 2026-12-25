@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Image
@@ -565,16 +566,6 @@ fun ModernMessageBubble(
         horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
     ) {
-        if (!isMine) {
-            UserAvatar(
-                api = api,
-                name = "P",
-                avatarUrl = null,
-                size = 28.dp
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-        }
-
         Column(
             modifier = Modifier
                 .widthIn(max = 285.dp)
@@ -824,6 +815,7 @@ fun MessageActionBar(
     isMine: Boolean,
     onReact: (String) -> Unit,
     onReply: () -> Unit,
+    onCopy: () -> Unit,
     onInfo: () -> Unit,
     onDeleteForMe: () -> Unit,
     onDeleteForEveryone: () -> Unit,
@@ -853,10 +845,9 @@ fun MessageActionBar(
             }
         }
 
-        SyndicDivider()
-
         val actions = buildList {
             add(Triple(Icons.AutoMirrored.Filled.Reply, "Balas", onReply))
+            add(Triple(Icons.Default.ContentCopy, "Salin", onCopy))
             add(Triple(Icons.Default.Info, "Info", onInfo))
             add(Triple(Icons.Default.Delete, "Hapus untuk saya", onDeleteForMe))
             if (isMine) {

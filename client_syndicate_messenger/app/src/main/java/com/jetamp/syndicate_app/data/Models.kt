@@ -39,6 +39,12 @@ data class ContactItem(
     val recipient: ContactUser
 )
 
+/**
+ * Baris ruang percakapan untuk daftar chat.
+ * `kind == "group"` -> CIRCLE (chat grup, maks 30 anggota, punya members).
+ * `kind == "direct"` -> chat pribadi 2 orang (server: /api/directs), `members`
+ * berisi tepat satu entri: lawan bicara.
+ */
 @Immutable
 data class CircleItem(
     val id: String,
@@ -51,6 +57,64 @@ data class CircleItem(
     val isArchived: Boolean = false,
     val members: List<ContactUser> = emptyList()
 )
+
+internal fun resolveDirectPeerUser(
+    circle: CircleItem,
+    currentUserId: String,
+    contacts: List<ContactItem>,
+    messages: List<MessageItem>
+): ContactUser? {
+    if (circle.kind != "direct" && circle.memberCount > 2) return null
+
+    fun ContactUser.asPeerOrNull() =
+        takeIf { id != currentUserId && displayName.isNotBlank() }
+
+    fun ContactItem.peerForCurrentUser(): ContactUser? = when (currentUserId) {
+        requester.id -> recipient
+        recipient.id -> requester
+        else -> null
+    }
+
+    val incomingSenderId = messages.lastOrNull {
+        it.senderId.isNotBlank() && it.senderId != currentUserId
+    }?.senderId
+    if (incomingSenderId != null) {
+        circle.members.firstOrNull { it.id == incomingSenderId }
+            ?.asPeerOrNull()
+            ?.let { return it }
+        contacts.firstNotNullOfOrNull { contact ->
+            contact.peerForCurrentUser()
+                ?.takeIf { it.id == incomingSenderId }
+                ?.asPeerOrNull()
+        }?.let { return it }
+    }
+
+    circle.members.firstOrNull { it.id != currentUserId }
+        ?.asPeerOrNull()
+        ?.let { return it }
+
+    val contactPeer = contacts.firstNotNullOfOrNull { contact ->
+        val peer = contact.peerForCurrentUser()?.asPeerOrNull() ?: return@firstNotNullOfOrNull null
+        peer.takeIf {
+            circle.name.equals(peer.displayName, ignoreCase = true) ||
+                (peer.pin.isNotBlank() && circle.name.contains(peer.pin, ignoreCase = true))
+        }
+    }
+    if (contactPeer != null) return contactPeer
+
+    // Fallback terakhir khusus chat direct: nama circle di server mengikuti nama
+    // TARGET siapa pun yang membuat circle, sehingga di sisi pembuat lawan bicara
+    // nama itu justru nama sendiri (mis. "Johan Cruyff"). Bila member snapshot
+    // belum tersedia dan user hanya punya SATU kontak accepted, chat direct itu
+    // pasti percakapan dengan kontak tersebut.
+    val isDirectCircle = circle.kind == "direct" || circle.memberCount <= 2
+    if (isDirectCircle) {
+        val candidates = contacts.mapNotNull { it.peerForCurrentUser()?.asPeerOrNull() }.distinctBy { it.id }
+        if (candidates.size == 1) return candidates.first()
+    }
+
+    return null
+}
 
 @Immutable
 data class UploadedMedia(
@@ -71,6 +135,9 @@ data class VoiceUploadSlot(
 @Immutable
 data class MessageItem(
     val id: String,
+    /** Jenis ruang: "circle" (grup) atau "direct" (chat 2 orang). */
+    val roomType: String = "circle",
+    /** ID ruang tempat pesan menempel (circles.id untuk grup, direct_chats.id untuk direct). */
     val circleId: String,
     val senderId: String,
     val kind: String,
@@ -102,13 +169,27 @@ fun formatVoiceDuration(durationMs: Int): String {
     return "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
 }
 
+/**
+ * Update profil peer yang datang realtime dari server (event `profile_updated`
+ * / `presence_updated` di topik pribadi `user:<id>`). Nilai null berarti server
+ * menyembunyikan field tersebut karena setelan privacy pemiliknya.
+ */
+@Immutable
+data class PeerProfileUpdate(
+    val userId: String,
+    val displayName: String? = null,
+    val avatarUrl: String? = null,
+    val presence: String? = null,
+    val lastSeenAt: String? = null
+)
+
 /** Penanda id ruang "draft": circle belum dibuat di server sampai pesan pertama dikirim. */
 const val DRAFT_CIRCLE_PREFIX = "draft:"
 
 /**
- * Circle sementara untuk chat pribadi yang belum punya pesan. Dipakai agar membuka
- * kontak / "Chat Baru" langsung menampilkan ruang chat TANPA membuat chat kosong di
- * daftar. Circle asli baru dibuat saat pesan pertama benar-benar dikirim.
+ * Circle sementara untuk chat pribadi yang belum dibuat di server (ruang "draft").
+ * Chat 2 orang TIDAK lagi dibuat sebagai circle di server — saat pesan pertama
+ * dikirim, klien memanggil POST /api/directs untuk membentuk direct chat asli.
  */
 fun draftDirectCircle(peer: ContactUser): CircleItem = CircleItem(
     id = "$DRAFT_CIRCLE_PREFIX${peer.id}",

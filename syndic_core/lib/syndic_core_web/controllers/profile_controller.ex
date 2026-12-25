@@ -44,7 +44,7 @@ defmodule SyndicCoreWeb.ProfileController do
       display_name: user.display_name,
       bio_status: user.bio_status,
       avatar_url: user.avatar_url,
-      presence: user.presence,
+      presence: SyndicCore.PresenceTracker.effective_presence(user),
       last_seen_at: user.last_seen_at || user.updated_at,
       read_receipts_enabled: user.read_receipts_enabled,
       last_seen_privacy: user.last_seen_privacy,

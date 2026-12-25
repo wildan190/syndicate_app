@@ -57,28 +57,6 @@ defmodule SyndicCoreWeb.CircleController do
     end
   end
 
-  def direct(conn, %{"target_user_id" => target_user_id}) do
-    case Circles.find_or_create_direct_circle(conn.assigns.current_user, target_user_id) do
-      {:ok, circle} ->
-        json(conn, %{
-          circle: %{
-            id: circle.id,
-            name: circle.name,
-            kind: circle.kind,
-            owner_id: circle.owner_id,
-            max_members: circle.max_members,
-            member_count: length(circle.members)
-          }
-        })
-
-      {:error, :cannot_chat_with_self} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{error: "cannot_chat_with_self"})
-
-      {:error, :not_found} ->
-        conn |> put_status(:not_found) |> json(%{error: "user_not_found"})
-    end
-  end
-
   def add_member(conn, %{"circle_id" => circle_id, "user_id" => target_user_id}) do
     case Circles.add_member(conn.assigns.current_user, circle_id, target_user_id) do
       {:ok, member} ->

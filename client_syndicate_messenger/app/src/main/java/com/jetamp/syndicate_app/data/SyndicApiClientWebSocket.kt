@@ -13,18 +13,27 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 internal fun SyndicApiClient.connectCircleWebSocket(
+    roomType: String,
     circleId: String,
     currentUserId: String,
     onNewMessage: () -> Unit,
+    onMessageAcked: (messageId: String, deliveredAt: String?, readAt: String?) -> Unit,
     onMessageDeleted: (String) -> Unit,
     onTypingStatusChanged: (userId: String, isTyping: Boolean) -> Unit,
-    onPresenceUpdated: (userId: String, presence: String) -> Unit
+    onPresenceUpdated: (userId: String, presence: String, lastSeenAt: String?) -> Unit,
+    onProfileUpdated: (PeerProfileUpdate) -> Unit
 ): SyndicWebSocketManager? {
     val t = token ?: return null
     return SyndicWebSocketManager(
@@ -32,12 +41,15 @@ internal fun SyndicApiClient.connectCircleWebSocket(
         baseUrl = baseUrl,
         token = t,
         deviceId = deviceId,
+        roomType = roomType,
         circleId = circleId,
         currentUserId = currentUserId,
         onNewMessage = onNewMessage,
+        onMessageAcked = onMessageAcked,
         onMessageDeleted = onMessageDeleted,
         onTypingStatusChanged = onTypingStatusChanged,
-        onPresenceUpdated = onPresenceUpdated
+        onPresenceUpdated = onPresenceUpdated,
+        onProfileUpdated = onProfileUpdated
     ).apply { connect() }
 }
 
@@ -46,12 +58,15 @@ class SyndicWebSocketManager(
     private val baseUrl: String,
     private val token: String,
     private val deviceId: String,
+    private val roomType: String,
     private val circleId: String,
     private val currentUserId: String,
     private val onNewMessage: () -> Unit,
+    private val onMessageAcked: (messageId: String, deliveredAt: String?, readAt: String?) -> Unit,
     private val onMessageDeleted: (String) -> Unit,
     private val onTypingStatusChanged: (userId: String, isTyping: Boolean) -> Unit,
-    private val onPresenceUpdated: (userId: String, presence: String) -> Unit
+    private val onPresenceUpdated: (userId: String, presence: String, lastSeenAt: String?) -> Unit,
+    private val onProfileUpdated: (PeerProfileUpdate) -> Unit
 ) {
     private var webSocket: okhttp3.WebSocket? = null
     private var ref = 1
@@ -62,8 +77,10 @@ class SyndicWebSocketManager(
         val request = Request.Builder().url(wsUrl).build()
         webSocket = client.newWebSocket(request, object : okhttp3.WebSocketListener() {
             override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) {
+                // Topik ruang: "circle:<id>" untuk grup, "direct:<id>" untuk chat
+                // 2 orang (domain direct terpisah dari circles di server).
                 val joinPayload = JSONObject().apply {
-                    put("topic", "circle:$circleId")
+                    put("topic", "$roomType:$circleId")
                     put("event", "phx_join")
                     put("payload", JSONObject())
                     put("ref", "${ref++}")
@@ -87,7 +104,18 @@ class SyndicWebSocketManager(
                 runCatching {
                     val obj = JSONObject(text)
                     val event = obj.optString("event")
-                    if (event == "message_sent" || event == "new_message" || event == "ping_dispatched" || event == "message_acked" || event == "broadcast") {
+                    if (event == "message_acked") {
+                        val payload = obj.optJSONObject("payload")
+                        val messageId = payload?.optString("message_id").orEmpty()
+                        if (messageId.isNotBlank()) {
+                            onMessageAcked(
+                                messageId,
+                                payload?.optString("delivered_at")?.takeUnless { it.isBlank() || it == "null" },
+                                payload?.optString("read_at")?.takeUnless { it.isBlank() || it == "null" }
+                            )
+                        }
+                        onNewMessage()
+                    } else if (event == "message_sent" || event == "new_message" || event == "ping_dispatched" || event == "broadcast") {
                         onNewMessage()
                     } else if (event == "message_deleted") {
                         val deletedId = obj.optJSONObject("payload")?.optString("message_id").orEmpty()
@@ -104,7 +132,35 @@ class SyndicWebSocketManager(
                         val userId = payload?.optString("user_id").orEmpty()
                         val presence = payload?.optString("presence").orEmpty()
                         if (userId.isNotEmpty() && presence.isNotEmpty()) {
-                            onPresenceUpdated(userId, presence)
+                            onPresenceUpdated(
+                                userId,
+                                presence,
+                                payload?.optString("last_seen_at")?.takeUnless { it.isBlank() || it == "null" }
+                            )
+                        }
+                    } else if (event == "profile_updated") {
+                        // Peer mengganti foto/nama/status: payload sudah disaring
+                        // server sesuai setelan privacy pemilik profil.
+                        val payload = obj.optJSONObject("payload")
+                        if (payload != null) {
+                            val userId = payload.optString("user_id")
+                                .takeUnless { it.isBlank() || it == "null" }
+                                ?: payload.optString("id").takeUnless { it.isBlank() || it == "null" }
+                            if (!userId.isNullOrEmpty()) {
+                                onProfileUpdated(
+                                    PeerProfileUpdate(
+                                        userId = userId,
+                                        displayName = payload.optString("display_name")
+                                            .takeUnless { it.isBlank() || it == "null" },
+                                        avatarUrl = payload.optString("avatar_url")
+                                            .takeUnless { it.isBlank() || it == "null" },
+                                        presence = payload.optString("presence")
+                                            .takeUnless { it.isBlank() || it == "null" },
+                                        lastSeenAt = payload.optString("last_seen_at")
+                                            .takeUnless { it.isBlank() || it == "null" }
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -118,7 +174,7 @@ class SyndicWebSocketManager(
 
     fun sendTypingStatus(isTyping: Boolean) {
         val payload = JSONObject().apply {
-            put("topic", "circle:$circleId")
+            put("topic", "$roomType:$circleId")
             put("event", "user_typing")
             put("payload", JSONObject().apply { put("typing", isTyping) })
             put("ref", "${ref++}")
@@ -128,6 +184,59 @@ class SyndicWebSocketManager(
 
     fun disconnect() {
         webSocket?.close(1000, "Closed")
+        webSocket = null
+    }
+}
+
+/**
+ * Socket kehadiran app-level: tetap terhubung selama user login sehingga server
+ * menandai user ONLINE (PresenceTracker berbasis socket hidup) dan aplikasi
+ * menerima update presence/profil peer pada topik pribadi `user:<id>` bahkan
+ * saat tidak sedang membuka ruang chat tertentu.
+ */
+class SyndicPresenceSocket(private val api: SyndicApiClient) {
+    private var webSocket: okhttp3.WebSocket? = null
+    private var keepAliveJob: Job? = null
+
+    fun start() {
+        if (keepAliveJob?.isActive == true) return
+        keepAliveJob = CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            while (isActive) {
+                runCatching { ensureConnected() }
+                delay(15_000)
+            }
+        }
+    }
+
+    fun stop() {
+        keepAliveJob?.cancel()
+        keepAliveJob = null
+        webSocket?.close(1000, "Logout")
+        webSocket = null
+    }
+
+    private fun ensureConnected() {
+        if (webSocket != null) return
+        val t = api.token ?: return
+        val wsUrl = api.baseUrl
+            .replace("http://", "ws://")
+            .replace("https://", "wss://") +
+            "/socket/websocket?token=$t&device_id=${api.deviceId}"
+        webSocket = api.http.newWebSocket(
+            okhttp3.Request.Builder().url(wsUrl).build(),
+            object : okhttp3.WebSocketListener() {
+                override fun onClosed(webSocket: okhttp3.WebSocket, code: Int, reason: String) {
+                    markDisconnected()
+                }
+
+                override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) {
+                    markDisconnected()
+                }
+            }
+        )
+    }
+
+    private fun markDisconnected() {
         webSocket = null
     }
 }

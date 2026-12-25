@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@file:OptIn(ExperimentalLayoutApi::class)
 
 package com.jetamp.syndicate_app.ui.screens
 
@@ -19,7 +19,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -29,8 +28,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -45,8 +43,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -70,6 +72,7 @@ import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.viewmodel.ChatRoomViewModel
 import com.jetamp.syndicate_app.ui.viewmodel.ChatRoomViewModelFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.withFrameNanos
@@ -87,6 +90,7 @@ fun ChatRoomScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val clipboardManager = LocalClipboardManager.current
 
     val viewModel: ChatRoomViewModel = viewModel(
         key = circle.id,
@@ -100,11 +104,13 @@ fun ChatRoomScreen(
     var previousMessageCount by remember(circle.id) { mutableIntStateOf(uiState.messages.size) }
     val inputFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
     var chatCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var inputBounds by remember { mutableStateOf<Rect?>(null) }
     val bubbleBounds = remember { mutableStateMapOf<String, Rect>() }
     val latestChatCoordinates = rememberUpdatedState(chatCoordinates)
     val latestInputBounds = rememberUpdatedState(inputBounds)
+    var messageListHeight by remember { mutableIntStateOf(0) }
 
     fun replyTo(message: MessageItem) {
         viewModel.setReplyingTo(message)
@@ -112,6 +118,18 @@ fun ChatRoomScreen(
             withFrameNanos { }
             inputFocusRequester.requestFocus()
             keyboardController?.show()
+        }
+    }
+
+    suspend fun scrollItemAboveInput(index: Int) {
+        listState.animateScrollToItem(index)
+        withFrameNanos { }
+        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+        val bottomInset = with(density) { 16.dp.toPx() }
+        val targetBottom = listState.layoutInfo.viewportEndOffset - bottomInset
+        val scrollDelta = item.offset + item.size - targetBottom
+        if (kotlin.math.abs(scrollDelta) > 1f) {
+            listState.animateScrollBy(scrollDelta)
         }
     }
 
@@ -202,9 +220,17 @@ fun ChatRoomScreen(
     val recordPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
+        if (granted && !viewModel.warnIfMicInUse()) {
             viewModel.startVoiceRecording()
         }
+    }
+
+    // Ruang chat hanya aktif (polling, WebSocket, read receipt) saat benar-benar
+    // ditampilkan. ViewModel bertahan per circle id, jadi tanpa gerbang ini ruang
+    // yang sudah ditinggalkan tetap mengirim ACK dibaca secara diam-diam.
+    DisposableEffect(circle.id) {
+        viewModel.setRoomVisible(true)
+        onDispose { viewModel.setRoomVisible(false) }
     }
 
     // Catatan: back (tombol sistem / gesture) ditangani oleh MainRoot lewat
@@ -226,6 +252,7 @@ fun ChatRoomScreen(
             val wasAtBottom = lastVisibleIndex >= previousMessageCount - 1
             val hasNewMessages = uiState.messages.size > previousMessageCount
             if (
+                !isImeVisible &&
                 uiState.replyingTo == null &&
                 wasAtBottom &&
                 hasNewMessages
@@ -234,6 +261,19 @@ fun ChatRoomScreen(
             }
             previousMessageCount = uiState.messages.size
         }
+    }
+
+    LaunchedEffect(isImeVisible, uiState.replyingTo?.id, uiState.messages.size, messageListHeight) {
+        if (!isImeVisible || uiState.messages.isEmpty()) return@LaunchedEffect
+
+        delay(100)
+        withFrameNanos { }
+        val replyId = uiState.replyingTo?.id
+        val targetIndex = replyId
+            ?.let { id -> uiState.messages.indexOfFirst { it.id == id } }
+            ?.takeIf { it >= 0 }
+            ?: uiState.messages.lastIndex
+        scrollItemAboveInput(targetIndex)
     }
 
     var swipeDragAmount by remember { mutableFloatStateOf(0f) }
@@ -329,21 +369,15 @@ fun ChatRoomScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .onSizeChanged { messageListHeight = it.height },
             contentPadding = PaddingValues(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom)
         ) {
             itemsIndexed(
                 items = uiState.messages,
                 key = { _, msg -> msg.id }
             ) { index, msg ->
-                val bringIntoViewRequester = remember(msg.id) { BringIntoViewRequester() }
-                LaunchedEffect(uiState.replyingTo?.id, isImeVisible) {
-                    if (uiState.replyingTo?.id == msg.id && isImeVisible) {
-                        withFrameNanos { }
-                        bringIntoViewRequester.bringIntoView()
-                    }
-                }
                 DisposableEffect(msg.id) {
                     onDispose { bubbleBounds.remove(msg.id) }
                 }
@@ -378,7 +412,6 @@ fun ChatRoomScreen(
                     onResendImage = { file -> viewModel.sendAnnotatedImage(file) },
                     isReplyFocused = focusedMessageId == msg.id,
                     modifier = Modifier
-                        .bringIntoViewRequester(bringIntoViewRequester)
                         .onGloballyPositioned { coordinates ->
                             bubbleBounds[msg.id] = coordinates.boundsInRoot()
                         }
@@ -428,9 +461,13 @@ fun ChatRoomScreen(
                 },
                 onMicClick = {
                     val perm = android.Manifest.permission.RECORD_AUDIO
-                    if (ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED) {
+                    // Peringatan VN: cek dulu status mic dari Android. Kalau mic
+                    // sedang dipakai, tampilkan peringatan & jangan mulai merekam.
+                    val micBusy = viewModel.warnIfMicInUse()
+                    val granted = ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+                    if (!micBusy && granted) {
                         viewModel.startVoiceRecording()
-                    } else {
+                    } else if (!micBusy) {
                         recordPermissionLauncher.launch(perm)
                     }
                 },
@@ -473,6 +510,20 @@ fun ChatRoomScreen(
                             },
                             onReply = {
                                 replyTo(target)
+                                actionTarget = null
+                            },
+                            onCopy = {
+                                val copyText = when (target.kind) {
+                                    "media" -> target.fileName?.takeIf { it.isNotBlank() } ?: target.body
+                                    "voice" -> target.body.ifBlank { "[Pesan Suara]" }
+                                    "ping" -> "PING!!!"
+                                    else -> if (target.body.startsWith("[Balas ke:")) {
+                                        target.body.substringAfter("]\n")
+                                    } else {
+                                        target.body
+                                    }
+                                }
+                                clipboardManager.setText(AnnotatedString(copyText))
                                 actionTarget = null
                             },
                             onInfo = {

@@ -16,6 +16,7 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -54,7 +55,8 @@ class SyndicApiClient(context: Context) {
 
     internal fun beginDirectCircleDeletion(
         circleId: String,
-        peerId: String?
+        peerId: String?,
+        roomType: String = "circle"
     ): Map<String, CompletableDeferred<Unit>> {
         val peerIds = directCircleCache.entries
             .filter { it.value.id == circleId }
@@ -63,7 +65,11 @@ class SyndicApiClient(context: Context) {
 
         synchronized(circleDataLock) {
             deletedCircleIds.add(circleId)
-            localStore.deleteCircleLocal(circleId)
+            if (roomType.equals("direct", ignoreCase = true)) {
+                localStore.deleteDirectLocal(circleId)
+            } else {
+                localStore.deleteCircleLocal(circleId)
+            }
             forgetDirectCircle(circleId)
         }
         if (peerIds.isEmpty()) return emptyMap()
@@ -105,27 +111,35 @@ class SyndicApiClient(context: Context) {
             it.value.id == circleId && it.key != currentUserId
         }?.key
 
-    internal fun rememberDirectCircles(circles: List<CircleItem>) {
+    internal fun rememberDirectCircles(directs: List<CircleItem>) {
         synchronized(circleDataLock) {
-            val activeCircles = circles.filterNot { deletedCircleIds.contains(it.id) }
-            val currentDirectCircleIds = activeCircles
-                .filter { it.kind == "direct" || it.memberCount <= 2 }
-                .mapTo(mutableSetOf()) { it.id }
+            val activeDirects = directs.filter {
+                it.kind.equals("direct", ignoreCase = true) && !deletedCircleIds.contains(it.id)
+            }
+            val currentDirectIds = activeDirects.mapTo(mutableSetOf()) { it.id }
             directCircleCache.entries
-                .filter { it.value.id !in currentDirectCircleIds }
+                .filter { it.value.id !in currentDirectIds }
                 .forEach { directCircleCache.remove(it.key, it.value) }
 
-            activeCircles.forEach { circle ->
-                if (circle.kind == "direct" || circle.memberCount <= 2) {
-                    circle.members.forEach { member ->
-                        if (member.id.isNotBlank()) directCircleCache[member.id] = circle
-                    }
+            activeDirects.forEach { direct ->
+                direct.members.forEach { peer ->
+                    if (peer.id.isNotBlank()) directCircleCache[peer.id] = direct
                 }
             }
         }
     }
 
     internal val http = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            try {
+                chain.proceed(chain.request())
+            } catch (error: IOException) {
+                throw IOException(
+                    "Koneksi ke server bermasalah. Periksa jaringan Anda dan coba lagi.",
+                    error
+                )
+            }
+        }
         .connectionPool(ConnectionPool(5, 30, TimeUnit.SECONDS))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)

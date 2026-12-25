@@ -47,6 +47,7 @@ internal suspend fun SyndicApiClient.uploadMedia(file: File, fileName: String, m
     }
 
 internal suspend fun SyndicApiClient.sendMediaMessage(
+    roomType: String,
     circleId: String,
     uploaded: UploadedMedia,
     localFilePath: String
@@ -63,11 +64,12 @@ internal suspend fun SyndicApiClient.sendMediaMessage(
                 put("size_bytes", uploaded.sizeBytes)
             })
         }
-        val respJson = postJson("/api/circles/$circleId/messages", payload, authenticated = true)
+        val respJson = postJson("${roomPathPrefix(roomType)}/$circleId/messages", payload, authenticated = true)
         val m = respJson.getJSONObject("message")
         val item = MessageItem(
             id = m.getString("id"),
-            circleId = circleId,
+            roomType = m.optString("room_type", roomType).ifEmpty { roomType },
+            circleId = m.optString("room_id", m.optString("circle_id", circleId)).ifEmpty { circleId },
             senderId = m.getString("sender_id"),
             kind = "media",
             body = uploaded.fileName,

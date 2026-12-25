@@ -63,6 +63,11 @@ fun ModernChatHeader(
         isPeerTyping -> "sedang mengetik..."
         !isDirect -> "${circle.memberCount} anggota • Circle"
         presence.equals("online", ignoreCase = true) || presence.equals("available", ignoreCase = true) -> "Online"
+        // Status manual (bukan offline) tetap ditampilkan selama peer online;
+        // nilai presence efektif dari server sudah "offline" bila socketnya mati.
+        presence.equals("busy", ignoreCase = true) -> "Sibuk"
+        presence.equals("away", ignoreCase = true) -> "Tidak di tempat"
+        presence.equals("brb", ignoreCase = true) -> "Sebentar lagi kembali"
         else -> com.jetamp.syndicate_app.data.SyndicCrypt.formatLastSeen(peerUser?.lastSeenAt)
     }
     val titleStyle = TextStyle(
