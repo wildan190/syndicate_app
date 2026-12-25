@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.jetamp.syndicate_app.data.MessageItem
@@ -454,7 +456,9 @@ fun ModernMessageBubble(
     onRetry: ((MessageItem) -> Unit)? = null,
     isActionActive: Boolean = false,
     reaction: String? = null,
-    onResendImage: ((File) -> Unit)? = null
+    onResendImage: ((File) -> Unit)? = null,
+    isReplyFocused: Boolean = false,
+    modifier: Modifier = Modifier
 ) {
     val isPing = message.kind == "ping"
     val isMedia = message.kind == "media"
@@ -476,7 +480,7 @@ fun ModernMessageBubble(
     var pressed by remember { mutableStateOf(false) }
     val bubbleScale by animateFloatAsState(
         targetValue = when {
-            isActionActive -> 1.04f
+            isActionActive || isReplyFocused -> 1.06f
             pressed -> 0.97f
             else -> 1f
         },
@@ -503,8 +507,9 @@ fun ModernMessageBubble(
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .zIndex(if (isActionActive || isReplyFocused) 1f else 0f)
             .offset { IntOffset(animatedOffsetX.roundToInt(), 0) }
             .pointerInput(message.id) {
                 detectHorizontalDragGestures(
@@ -548,7 +553,7 @@ fun ModernMessageBubble(
             modifier = Modifier
                 .widthIn(max = 285.dp)
                 .graphicsLayer(scaleX = bubbleScale, scaleY = bubbleScale)
-                .shadow(if (isActionActive) 12.dp else 0.dp, bubbleShape)
+                .shadow(if (isActionActive || isReplyFocused) 16.dp else 0.dp, bubbleShape)
                 .clip(bubbleShape)
                 .background(bubbleBrush, shape = bubbleShape)
                 .padding(horizontal = 14.dp, vertical = 10.dp)
@@ -798,47 +803,47 @@ fun MessageActionBar(
     onDeleteForEveryone: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val shape = RoundedCornerShape(
-        topStart = if (isMine) 24.dp else 10.dp,
-        bottomStart = if (isMine) 24.dp else 10.dp,
-        topEnd = if (isMine) 10.dp else 24.dp,
-        bottomEnd = if (isMine) 10.dp else 24.dp
-    )
+    val actionCount = if (isMine) 4 else 3
     Column(
-        modifier = Modifier
-            .graphicsLayer(rotationZ = if (isMine) -3f else 3f)
-            .shadow(18.dp, shape)
-            .clip(shape)
-            .background(SyndicColors.PureWhite)
-            .padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.Start
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
-        // Baris reaksi cepat (sesi lokal).
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            REACT_EMOJIS.forEach { emoji ->
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+            REACT_EMOJIS.forEachIndexed { index, emoji ->
                 Box(
                     modifier = Modifier
+                        .offset(y = if (index == 0 || index == REACT_EMOJIS.lastIndex) 5.dp else 0.dp)
+                        .size(38.dp)
+                        .shadow(5.dp, CircleShape)
                         .clip(CircleShape)
-                        .clickable { onReact(emoji) }
-                        .padding(6.dp)
+                        .background(SyndicColors.PureWhite)
+                        .clickable { onReact(emoji) },
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(text = emoji, fontSize = 18.sp)
                 }
             }
         }
 
-        SyndicDivider()
-
-        MessageActionButton(Icons.Default.Info, "Info", onInfo)
-        MessageActionButton(Icons.Default.Delete, "Hapus untuk saya", onDeleteForMe, danger = true)
-        if (isMine) {
-            MessageActionButton(Icons.Default.DeleteForever, "Hapus untuk semua", onDeleteForEveryone, danger = true)
+        val actions = buildList {
+            add(Triple(Icons.Default.Info, "Info", onInfo))
+            add(Triple(Icons.Default.Delete, "Hapus untuk saya", onDeleteForMe))
+            if (isMine) {
+                add(Triple(Icons.Default.DeleteForever, "Hapus untuk semua", onDeleteForEveryone))
+            }
+            add(Triple(Icons.Default.Close, "Tutup", onDismiss))
         }
-        MessageActionButton(Icons.Default.Close, "Batal", onDismiss)
+        actions.forEachIndexed { index, (icon, label, action) ->
+            val distanceFromCenter = minOf(index, actionCount - 1 - index)
+            val curve = (distanceFromCenter * 10).dp
+            MessageActionButton(
+                icon = icon,
+                label = label,
+                onClick = action,
+                danger = label.startsWith("Hapus"),
+                modifier = Modifier.offset(x = if (isMine) -curve else curve)
+            )
+        }
     }
 }
 
@@ -847,12 +852,15 @@ private fun MessageActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     onClick: () -> Unit,
-    danger: Boolean = false
+    danger: Boolean = false,
+    modifier: Modifier = Modifier
 ) {
     val tint = if (danger) Color(0xFFDC2626) else SyndicColors.PureBlack
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
+            .shadow(5.dp, SyndicShapes.Pill)
+            .clip(SyndicShapes.Pill)
+            .background(SyndicColors.PureWhite)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1006,6 +1014,11 @@ private fun MediaMessageContent(
     }
 
     val currentBitmap = bitmap
+    val bitmapAlpha by animateFloatAsState(
+        targetValue = if (currentBitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "media_thumbnail_fade"
+    )
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1032,14 +1045,16 @@ private fun MediaMessageContent(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 140.dp, max = 220.dp)
+                    .height(180.dp)
                     .clip(RoundedCornerShape(8.dp))
             ) {
                 Image(
                     bitmap = currentBitmap,
                     contentDescription = message.fileName ?: "Image",
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = bitmapAlpha }
                 )
 
                 if (isUploading) {
@@ -1071,6 +1086,41 @@ private fun MediaMessageContent(
                             )
                         }
                     }
+                }
+            }
+        } else if (isImage && !isUploading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SyndicColors.SurfaceElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (downloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            color = SyndicColors.InkMuted,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Image,
+                            contentDescription = null,
+                            tint = SyndicColors.InkMuted,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    Text(
+                        text = if (downloading) "MEMUAT FOTO..." else "FOTO BELUM TERSEDIA",
+                        color = SyndicColors.InkMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
             }
         } else if (isUploading) {

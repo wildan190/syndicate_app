@@ -100,6 +100,7 @@ fun MainRoot(
     var currentUser by remember { mutableStateOf<UserProfile?>(null) }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var selectedCircle by remember { mutableStateOf<CircleItem?>(null) }
+    var chatListRefreshKey by remember { mutableIntStateOf(0) }
     var pendingChatDraft by remember { mutableStateOf<String?>(null) }
     // Menyimpan circle terakhir yang dibuka agar ruang chat tetap bisa digambar selama
     // animasi keluar (predictive back) sebelum state benar-benar ditutup.
@@ -168,6 +169,7 @@ fun MainRoot(
         try {
             progress.collect { event -> roomSlide.snapTo(event.progress) }
             selectedCircle = null
+            chatListRefreshKey++
             pendingChatDraft = null
         } catch (cancellation: CancellationException) {
             // Gesture dibatalkan -> kembalikan ruang chat ke posisi terbuka.
@@ -310,6 +312,7 @@ fun MainRoot(
                         // memakai predictive back karena panel tidak digeser penuh).
                         BackHandler(enabled = selectedCircle != null) {
                             selectedCircle = null
+                            chatListRefreshKey++
                             pendingChatDraft = null
                         }
                         Row(modifier = Modifier.fillMaxSize()) {
@@ -335,7 +338,8 @@ fun MainRoot(
                                                     searchQuery = chatsSearch,
                                                     onSearchChange = { chatsSearch = it },
                                                     onOpenCircle = { selectedCircle = it },
-                                                    onPreviewChange = { previewedCircle = it }
+                                                    onPreviewChange = { previewedCircle = it },
+                                                    refreshKey = chatListRefreshKey
                                                 )
                                                 1 -> ContactsTab(
                                                     api = api,
@@ -462,7 +466,8 @@ fun MainRoot(
                                                 searchQuery = chatsSearch,
                                                 onSearchChange = { chatsSearch = it },
                                                 onOpenCircle = { selectedCircle = it },
-                                                onPreviewChange = { previewedCircle = it }
+                                                onPreviewChange = { previewedCircle = it },
+                                                refreshKey = chatListRefreshKey
                                             )
                                             1 -> ContactsTab(
                                                 api = api,
@@ -524,6 +529,7 @@ fun MainRoot(
                                         onShareConsumed = { sharePendingFiles = emptyList() },
                                         onBack = {
                                             selectedCircle = null
+                                            chatListRefreshKey++
                                             pendingChatDraft = null
                                             sharePendingFiles = emptyList()
                                         }

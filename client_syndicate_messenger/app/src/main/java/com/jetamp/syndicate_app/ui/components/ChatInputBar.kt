@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -287,14 +288,14 @@ fun ModernChatInputBar(
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences
                     ),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 19.dp),
                     decorationBox = { innerTextField ->
                         if (textState.isEmpty()) {
                             Text(
                                 text = if (uploading) "MENGUNGGAH MEDIA..." else "Ketik pesan...",
-                                color = SyndicColors.InkSubtle,
-                                fontSize = 13.5.sp,
-                                lineHeight = 19.sp
+                                style = fieldTextStyle.copy(color = SyndicColors.InkSubtle)
                             )
                         }
                         innerTextField()

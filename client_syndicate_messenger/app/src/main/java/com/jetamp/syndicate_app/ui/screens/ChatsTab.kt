@@ -62,7 +62,8 @@ fun ChatsTab(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onOpenCircle: (CircleItem) -> Unit,
-    onPreviewChange: (CircleItem?) -> Unit = {}
+    onPreviewChange: (CircleItem?) -> Unit = {},
+    refreshKey: Int = 0
 ) {
     var previewCircle by remember { mutableStateOf<CircleItem?>(null) }
     // Bottom sheet "Chat Baru": daftar kontak + kolom pencarian, slide-up & bisa diperbesar.
@@ -89,7 +90,7 @@ fun ChatsTab(
         onPreviewChange(previewCircle)
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(refreshKey) {
         viewModel.loadLocalAndRefresh()
         viewModel.refresh()
     }

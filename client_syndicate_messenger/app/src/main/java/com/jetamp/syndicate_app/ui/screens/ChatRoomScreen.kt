@@ -103,6 +103,7 @@ fun ChatRoomScreen(
     // dan target dialog Informasi Pesan.
     var actionTarget by remember { mutableStateOf<MessageItem?>(null) }
     var infoTarget by remember { mutableStateOf<MessageItem?>(null) }
+    val focusedMessageId = actionTarget?.id ?: uiState.replyingTo?.id
     // Reaksi cepat (sesi lokal): messageId -> emoji yang dipilih.
     val reactions = remember { mutableStateMapOf<String, String>() }
 
@@ -209,25 +210,28 @@ fun ChatRoomScreen(
                         }
                     )
                 }
-                // Saat menu aksi terbuka, latar percakapan diblur agar bubble
-                // terpilih dan menunya menonjol (frosted glass).
-                .blur(
-                    radius = if (actionTarget != null) 14.dp else 0.dp,
-                    edgeTreatment = BlurredEdgeTreatment.Unbounded
-                )
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-        ModernChatHeader(
-            api = api,
-            circle = circle,
-            peerUser = uiState.peerUser,
-            isPeerTyping = uiState.isPeerTyping,
-            onBack = onBack,
-            onSendPing = {
-                viewModel.sendPing(onPingSent = { triggerPingVibration(context) })
-            }
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .blur(
+                    radius = if (focusedMessageId != null) 10.dp else 0.dp,
+                    edgeTreatment = BlurredEdgeTreatment.Unbounded
+                )
+        ) {
+            ModernChatHeader(
+                api = api,
+                circle = circle,
+                peerUser = uiState.peerUser,
+                isPeerTyping = uiState.isPeerTyping,
+                onBack = onBack,
+                onSendPing = {
+                    viewModel.sendPing(onPingSent = { triggerPingVibration(context) })
+                }
+            )
+        }
 
         if (uiState.statusNote != null) {
             Text(
@@ -239,6 +243,10 @@ fun ChatRoomScreen(
                     .fillMaxWidth()
                     .background(SyndicColors.SurfaceElevated)
                     .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .blur(
+                        radius = if (focusedMessageId != null) 10.dp else 0.dp,
+                        edgeTreatment = BlurredEdgeTreatment.Unbounded
+                    )
             )
         }
 
@@ -260,7 +268,14 @@ fun ChatRoomScreen(
                 val prevDateHeader = prevMsg?.let { getFormattedDateHeader(it.insertedAt) }
 
                 if (index == 0 || currentDateHeader != prevDateHeader) {
-                    DateHeaderItem(dateString = currentDateHeader)
+                    Box(
+                        modifier = Modifier.blur(
+                            radius = if (focusedMessageId != null) 10.dp else 0.dp,
+                            edgeTreatment = BlurredEdgeTreatment.Unbounded
+                        )
+                    ) {
+                        DateHeaderItem(dateString = currentDateHeader)
+                    }
                 }
 
                 ModernMessageBubble(
@@ -276,7 +291,12 @@ fun ChatRoomScreen(
                     onRetry = { m -> viewModel.retryMessage(m) },
                     isActionActive = actionTarget?.id == msg.id,
                     reaction = reactions[msg.id],
-                    onResendImage = { file -> viewModel.sendAnnotatedImage(file) }
+                    onResendImage = { file -> viewModel.sendAnnotatedImage(file) },
+                    isReplyFocused = focusedMessageId == msg.id,
+                    modifier = Modifier.blur(
+                        radius = if (focusedMessageId != null && focusedMessageId != msg.id) 10.dp else 0.dp,
+                        edgeTreatment = BlurredEdgeTreatment.Unbounded
+                    )
                 )
             }
         }
@@ -289,40 +309,49 @@ fun ChatRoomScreen(
             com.jetamp.syndicate_app.ui.components.TypingIndicatorBubble(name = uiState.peerUser?.displayName ?: "Lawan chat")
         }
 
-        ModernChatInputBar(
-            input = uiState.input,
-            uploading = uiState.uploading,
-            replyingTo = uiState.replyingTo,
-            recording = uiState.isRecording,
-            recordElapsedMs = uiState.recordElapsedMs,
-            recordWaveform = uiState.recordWaveform,
-            onInputChange = { viewModel.onInputChange(it) },
-            onSend = { text -> viewModel.sendMessage(text) },
-            onCancelReply = { viewModel.setReplyingTo(null) },
-            onPickPhoto = { photoPicker.launch("image/*") },
-            onPickDocument = { documentPicker.launch(arrayOf("*/*")) },
-            onPickAudio = { audioPicker.launch("audio/*") },
-            onOpenCamera = {
-                val perm = android.Manifest.permission.CAMERA
-                if (ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED) {
-                    runCatching {
-                        cameraLauncher.launch(null)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .blur(
+                    radius = if (focusedMessageId != null) 10.dp else 0.dp,
+                    edgeTreatment = BlurredEdgeTreatment.Unbounded
+                )
+        ) {
+            ModernChatInputBar(
+                input = uiState.input,
+                uploading = uiState.uploading,
+                replyingTo = uiState.replyingTo,
+                recording = uiState.isRecording,
+                recordElapsedMs = uiState.recordElapsedMs,
+                recordWaveform = uiState.recordWaveform,
+                onInputChange = { viewModel.onInputChange(it) },
+                onSend = { text -> viewModel.sendMessage(text) },
+                onCancelReply = { viewModel.setReplyingTo(null) },
+                onPickPhoto = { photoPicker.launch("image/*") },
+                onPickDocument = { documentPicker.launch(arrayOf("*/*")) },
+                onPickAudio = { audioPicker.launch("audio/*") },
+                onOpenCamera = {
+                    val perm = android.Manifest.permission.CAMERA
+                    if (ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED) {
+                        runCatching {
+                            cameraLauncher.launch(null)
+                        }
+                    } else {
+                        permissionLauncher.launch(perm)
                     }
-                } else {
-                    permissionLauncher.launch(perm)
-                }
-            },
-            onMicClick = {
-                val perm = android.Manifest.permission.RECORD_AUDIO
-                if (ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED) {
-                    viewModel.startVoiceRecording()
-                } else {
-                    recordPermissionLauncher.launch(perm)
-                }
-            },
-            onCancelRecord = { viewModel.cancelVoiceRecording() },
-            onSendRecord = { viewModel.sendVoiceRecording() }
-        )
+                },
+                onMicClick = {
+                    val perm = android.Manifest.permission.RECORD_AUDIO
+                    if (ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED) {
+                        viewModel.startVoiceRecording()
+                    } else {
+                        recordPermissionLauncher.launch(perm)
+                    }
+                },
+                onCancelRecord = { viewModel.cancelVoiceRecording() },
+                onSendRecord = { viewModel.sendVoiceRecording() }
+            )
+        }
       }
 
         // Menu aksi mengambang tepat di samping bubble yang dipilih (long-press):
