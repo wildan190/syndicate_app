@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -46,12 +47,79 @@ class SyndicApiClient(context: Context) {
      * Diisi dari [listCircles] & [ensureDirectCircle].
      */
     internal val directCircleCache = java.util.concurrent.ConcurrentHashMap<String, CircleItem>()
+    internal val pendingDirectCircleDeletes =
+        java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val deletedCircleIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    internal val circleDataLock = Any()
+
+    internal fun beginDirectCircleDeletion(
+        circleId: String,
+        peerId: String?
+    ): Map<String, CompletableDeferred<Unit>> {
+        val peerIds = directCircleCache.entries
+            .filter { it.value.id == circleId }
+            .mapTo(mutableSetOf()) { it.key }
+        peerId?.takeIf { it.isNotBlank() }?.let(peerIds::add)
+
+        synchronized(circleDataLock) {
+            deletedCircleIds.add(circleId)
+            localStore.deleteCircleLocal(circleId)
+            forgetDirectCircle(circleId)
+        }
+        if (peerIds.isEmpty()) return emptyMap()
+
+        val barrier = CompletableDeferred<Unit>()
+        val pending = peerIds.associateWith { barrier }
+        pending.forEach { (id, completion) -> pendingDirectCircleDeletes[id] = completion }
+        return pending
+    }
+
+    internal fun completeDirectCircleDeletion(
+        pending: Map<String, CompletableDeferred<Unit>>
+    ) {
+        pending.forEach { (peerId, completion) ->
+            pendingDirectCircleDeletes.remove(peerId, completion)
+            completion.complete(Unit)
+        }
+    }
+
+    internal fun forgetDirectCircle(circleId: String) {
+        synchronized(circleDataLock) {
+            directCircleCache.entries
+                .filter { it.value.id == circleId }
+                .forEach { directCircleCache.remove(it.key, it.value) }
+        }
+    }
+
+    internal fun isCircleDeleted(circleId: String): Boolean =
+        deletedCircleIds.contains(circleId)
+
+    internal fun restoreCircleAfterDeleteFailure(circleId: String) {
+        synchronized(circleDataLock) {
+            deletedCircleIds.remove(circleId)
+        }
+    }
+
+    internal fun directPeerIdFor(circleId: String, currentUserId: String): String? =
+        directCircleCache.entries.firstOrNull {
+            it.value.id == circleId && it.key != currentUserId
+        }?.key
 
     internal fun rememberDirectCircles(circles: List<CircleItem>) {
-        circles.forEach { circle ->
-            if (circle.kind == "direct" || circle.memberCount <= 2) {
-                circle.members.forEach { member ->
-                    if (member.id.isNotBlank()) directCircleCache[member.id] = circle
+        synchronized(circleDataLock) {
+            val activeCircles = circles.filterNot { deletedCircleIds.contains(it.id) }
+            val currentDirectCircleIds = activeCircles
+                .filter { it.kind == "direct" || it.memberCount <= 2 }
+                .mapTo(mutableSetOf()) { it.id }
+            directCircleCache.entries
+                .filter { it.value.id !in currentDirectCircleIds }
+                .forEach { directCircleCache.remove(it.key, it.value) }
+
+            activeCircles.forEach { circle ->
+                if (circle.kind == "direct" || circle.memberCount <= 2) {
+                    circle.members.forEach { member ->
+                        if (member.id.isNotBlank()) directCircleCache[member.id] = circle
+                    }
                 }
             }
         }

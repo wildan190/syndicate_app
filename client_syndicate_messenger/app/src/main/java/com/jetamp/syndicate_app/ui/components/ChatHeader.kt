@@ -31,6 +31,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetamp.syndicate_app.data.CircleItem
@@ -40,9 +42,7 @@ import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 
-/**
- * Header component for Chat Room following BBM Luxury Monochrome guidelines (Dark Header bar, icon-only PING, no box on back button, no PIN).
- */
+/** Compact room header with tightly grouped identity and presence. */
 @Composable
 fun ModernChatHeader(
     api: SyndicApiClient,
@@ -59,120 +59,110 @@ fun ModernChatHeader(
     // agar tidak menampilkan status online yang belum tentu benar (privacy).
     val presence = peerUser?.presence ?: "offline"
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(SyndicColors.PureBlack)
-            .statusBarsPadding()
-            // Tinggi konten disamakan dengan top bar halaman Chats (56.dp) agar
-            // ukuran header konsisten secara vertikal di seluruh aplikasi.
-            .height(56.dp)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Back Button (ikon bulat lembut, tanpa blok gelap)
-        Box(
+    val statusText = when {
+        isPeerTyping -> "sedang mengetik..."
+        !isDirect -> "${circle.memberCount} anggota • Circle"
+        presence.equals("online", ignoreCase = true) || presence.equals("available", ignoreCase = true) -> "Online"
+        else -> com.jetamp.syndicate_app.data.SyndicCrypt.formatLastSeen(peerUser?.lastSeenAt)
+    }
+    val titleStyle = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        lineHeight = 18.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false)
+    )
+    val statusStyle = TextStyle(
+        fontSize = 11.sp,
+        lineHeight = 13.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false)
+    )
+
+    Column(modifier = Modifier.fillMaxWidth().background(SyndicColors.PureWhite).statusBarsPadding()) {
+        Row(
             modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onBack)
-                .padding(8.dp),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .height(60.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Kembali",
-                tint = SyndicColors.PureWhite,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
-        Spacer(modifier = Modifier.width(4.dp))
-
-        // Avatar
-        UserAvatar(
-            api = api,
-            name = headerTitle,
-            avatarUrl = avatarUrl,
-            presence = presence,
-            size = 36.dp
-        )
-
-        Spacer(modifier = Modifier.width(12.dp))
-
-        // Title and Info
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = headerTitle,
-                    color = SyndicColors.PureWhite,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.5.sp,
-                    maxLines = 1
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(SyndicColors.SurfaceElevated)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Kembali",
+                    tint = SyndicColors.PureBlack,
+                    modifier = Modifier.size(20.dp)
                 )
-                if (!isDirect) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .background(Color(0x1FFFFFFF), SyndicShapes.Pill)
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
+            }
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            UserAvatar(
+                api = api,
+                name = headerTitle,
+                avatarUrl = avatarUrl,
+                presence = presence,
+                size = 42.dp
+            )
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = headerTitle,
+                        color = SyndicColors.PureBlack,
+                        style = titleStyle,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (!isDirect) {
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "${circle.memberCount} MBR",
-                            color = Color(0xFFE4E4E7),
+                            color = SyndicColors.InkMuted,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                     }
                 }
+                Text(
+                    text = statusText,
+                    color = if (isPeerTyping) SyndicColors.PureBlack else SyndicColors.InkMuted,
+                    style = statusStyle,
+                    maxLines = 1
+                )
             }
 
-            Spacer(modifier = Modifier.height(1.dp))
+            Spacer(modifier = Modifier.width(8.dp))
 
-            if (isPeerTyping) {
-                Text(
-                    text = "sedang mengetik...",
-                    color = Color(0xFF22C55E),
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            } else if (!isDirect) {
-                Text(
-                    text = "Circle • maks 30 anggota",
-                    color = Color(0xFF9CA3AF),
-                    fontSize = 9.5.sp
-                )
-            } else {
-                val lastSeenText = if (presence.equals("online", ignoreCase = true) || presence.equals("available", ignoreCase = true)) {
-                    "Online"
-                } else {
-                    com.jetamp.syndicate_app.data.SyndicCrypt.formatLastSeen(peerUser?.lastSeenAt)
-                }
-                Text(
-                    text = lastSeenText,
-                    color = Color(0xFF9CA3AF),
-                    fontSize = 9.5.sp
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(SyndicColors.SurfaceElevated)
+                    .clickable(onClick = onSendPing),
+                contentAlignment = Alignment.Center
+            ) {
+                SyndicConciergeBellIcon(
+                    color = SyndicColors.PureBlack,
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        // PING Button (ikon bulat lembut)
-        Box(
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onSendPing)
-                .padding(8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            SyndicConciergeBellIcon(
-                color = SyndicColors.PureWhite,
-                modifier = Modifier.size(20.dp)
-            )
-        }
+        SyndicDivider()
     }
-    SyndicDivider(color = Color(0xFF27272A))
 }
 
 /**

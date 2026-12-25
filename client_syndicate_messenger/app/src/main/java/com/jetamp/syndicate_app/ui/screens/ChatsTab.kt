@@ -23,7 +23,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,6 +44,7 @@ import com.jetamp.syndicate_app.data.ContactUser
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
 import com.jetamp.syndicate_app.data.draftDirectCircle
+import com.jetamp.syndicate_app.data.findCachedDirectCircle
 import com.jetamp.syndicate_app.ui.components.SwipeableCircleRow
 import com.jetamp.syndicate_app.ui.components.SyndicLuxuryChatBackground
 import com.jetamp.syndicate_app.ui.components.UserAvatar
@@ -69,6 +72,7 @@ fun ChatsTab(
     // Bottom sheet "Chat Baru": daftar kontak + kolom pencarian, slide-up & bisa diperbesar.
     var showNewChatSheet by remember { mutableStateOf(false) }
     var newChatSearch by remember { mutableStateOf("") }
+    var pendingDeleteCircle by remember { mutableStateOf<CircleItem?>(null) }
 
     val viewModel: ChatsViewModel = viewModel(
         factory = ChatsViewModelFactory(api, currentUser.id)
@@ -313,7 +317,7 @@ fun ChatsTab(
                                 onOpen = { onOpenCircle(circle) },
                                 onPin = { viewModel.togglePin(circle.id) },
                                 onArchive = { viewModel.toggleArchive(circle.id) },
-                                onDelete = { viewModel.deleteCircle(circle.id) },
+                                onDelete = { pendingDeleteCircle = circle },
                                 onPreviewStart = { previewCircle = circle },
                                 onPreviewEnd = { previewCircle = null }
                             )
@@ -371,13 +375,45 @@ fun ChatsTab(
                 search = newChatSearch,
                 onSearchChange = { newChatSearch = it },
                 onStartChat = { peer ->
-                    // Buka ruang chat "draft" langsung tanpa membuat circle di server.
-                    // Chat (circle) baru benar-benar dibuat saat pesan pertama dikirim.
+                    val existingCircle = uiState.circles.firstOrNull { circle ->
+                        circle.kind == "direct" && uiState.peerMap[circle.id]?.id == peer.id
+                    } ?: api.findCachedDirectCircle(peer.id)
+
                     showNewChatSheet = false
-                    onOpenCircle(draftDirectCircle(peer))
+                    onOpenCircle(
+                        existingCircle?.let { existing ->
+                            if (existing.members.any { it.id == peer.id }) existing
+                            else existing.copy(members = listOf(peer))
+                        } ?: draftDirectCircle(peer)
+                    )
                 }
             )
         }
+    }
+
+    pendingDeleteCircle?.let { circle ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteCircle = null },
+            title = { Text("Hapus seluruh percakapan?") },
+            text = {
+                Text("Chat dengan ${circle.name} dan semua pesannya akan dihapus.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteCircle(circle.id)
+                        pendingDeleteCircle = null
+                    }
+                ) {
+                    Text("Ya, hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteCircle = null }) {
+                    Text("Tidak")
+                }
+            }
+        )
     }
 }
 

@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 
 package com.jetamp.syndicate_app.ui.screens
 
@@ -19,21 +19,34 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,13 +67,12 @@ import com.jetamp.syndicate_app.ui.components.SyndicLuxuryChatBackground
 import com.jetamp.syndicate_app.ui.components.formatTimestamp
 import com.jetamp.syndicate_app.ui.components.getFormattedDateHeader
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
-import com.jetamp.syndicate_app.ui.theme.SyndicOutlinedButton
 import com.jetamp.syndicate_app.ui.viewmodel.ChatRoomViewModel
 import com.jetamp.syndicate_app.ui.viewmodel.ChatRoomViewModelFactory
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.withFrameNanos
 import java.io.File
 
 @Composable
@@ -75,19 +87,45 @@ fun ChatRoomScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
 
     val viewModel: ChatRoomViewModel = viewModel(
         key = circle.id,
         factory = ChatRoomViewModelFactory(api, currentUser, circle, initialDraft)
     )
     val uiState by viewModel.uiState.collectAsState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = uiState.messages.lastIndex.coerceAtLeast(0)
+    )
+    var initialMessageLoadFinished by remember(circle.id) { mutableStateOf(false) }
+    var previousMessageCount by remember(circle.id) { mutableIntStateOf(uiState.messages.size) }
+    val inputFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var chatCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var inputBounds by remember { mutableStateOf<Rect?>(null) }
+    val bubbleBounds = remember { mutableStateMapOf<String, Rect>() }
+    val latestChatCoordinates = rememberUpdatedState(chatCoordinates)
+    val latestInputBounds = rememberUpdatedState(inputBounds)
+
+    fun replyTo(message: MessageItem) {
+        viewModel.setReplyingTo(message)
+        scope.launch {
+            withFrameNanos { }
+            inputFocusRequester.requestFocus()
+            keyboardController?.show()
+        }
+    }
 
     // Muat ulang pesan dari server setiap ruang chat dibuka. Penting agar pesan
     // yang baru dikirim dari luar (mis. "Bagikan momen ke kontak") langsung tampil
     // tanpa harus menunggu polling 15 detik / reload manual.
     LaunchedEffect(circle.id) {
         viewModel.loadMessages()
+        val messageCount = viewModel.uiState.value.messages.size
+        if (messageCount > 0) {
+            listState.scrollToItem(messageCount - 1)
+        }
+        previousMessageCount = messageCount
+        initialMessageLoadFinished = true
     }
 
     // Kirim gambar yang dibagikan dari galeri (menu "Bagikan/Kirim ke") sekali
@@ -104,6 +142,9 @@ fun ChatRoomScreen(
     var actionTarget by remember { mutableStateOf<MessageItem?>(null) }
     var infoTarget by remember { mutableStateOf<MessageItem?>(null) }
     val focusedMessageId = actionTarget?.id ?: uiState.replyingTo?.id
+    val latestFocusedBubbleBounds = rememberUpdatedState(
+        focusedMessageId?.let { bubbleBounds[it] }
+    )
     // Reaksi cepat (sesi lokal): messageId -> emoji yang dipilih.
     val reactions = remember { mutableStateMapOf<String, String>() }
 
@@ -179,13 +220,19 @@ fun ChatRoomScreen(
 
     val isImeVisible = WindowInsets.isImeVisible
 
-    // Key hanya memakai boolean isImeVisible + jumlah pesan. Sebelumnya memakai nilai
-    // padding IME (Float) yang berubah tiap frame saat animasi keyboard, sehingga
-    // animateScrollToItem terus di-cancel dan animasi scroll jadi patah-patah.
-    LaunchedEffect(isImeVisible, uiState.messages.size) {
-        if (uiState.messages.isNotEmpty()) {
-            delay(60)
-            listState.animateScrollToItem(uiState.messages.size - 1)
+    LaunchedEffect(uiState.messages.size, initialMessageLoadFinished) {
+        if (initialMessageLoadFinished && uiState.messages.isNotEmpty()) {
+            val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val wasAtBottom = lastVisibleIndex >= previousMessageCount - 1
+            val hasNewMessages = uiState.messages.size > previousMessageCount
+            if (
+                uiState.replyingTo == null &&
+                wasAtBottom &&
+                hasNewMessages
+            ) {
+                listState.animateScrollToItem(uiState.messages.lastIndex)
+            }
+            previousMessageCount = uiState.messages.size
         }
     }
 
@@ -197,6 +244,7 @@ fun ChatRoomScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { chatCoordinates = it }
                 .pointerInput(Unit) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
@@ -209,6 +257,32 @@ fun ChatRoomScreen(
                             swipeDragAmount += dragAmount
                         }
                     )
+                }
+                .pointerInput(focusedMessageId) {
+                    if (focusedMessageId != null) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial
+                            )
+                            val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                            if (up != null) {
+                                val dx = up.position.x - down.position.x
+                                val dy = up.position.y - down.position.y
+                                if (dx * dx + dy * dy <= viewConfiguration.touchSlop * viewConfiguration.touchSlop) {
+                                    val rootPosition = latestChatCoordinates.value?.localToRoot(up.position)
+                                    val tappedFocusedBubble = rootPosition != null &&
+                                        latestFocusedBubbleBounds.value?.contains(rootPosition) == true
+                                    val tappedInput = rootPosition != null &&
+                                        latestInputBounds.value?.contains(rootPosition) == true
+                                    if (!tappedFocusedBubble && !tappedInput) {
+                                        actionTarget = null
+                                        viewModel.setReplyingTo(null)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 .navigationBarsPadding()
                 .imePadding()
@@ -263,6 +337,16 @@ fun ChatRoomScreen(
                 items = uiState.messages,
                 key = { _, msg -> msg.id }
             ) { index, msg ->
+                val bringIntoViewRequester = remember(msg.id) { BringIntoViewRequester() }
+                LaunchedEffect(uiState.replyingTo?.id, isImeVisible) {
+                    if (uiState.replyingTo?.id == msg.id && isImeVisible) {
+                        withFrameNanos { }
+                        bringIntoViewRequester.bringIntoView()
+                    }
+                }
+                DisposableEffect(msg.id) {
+                    onDispose { bubbleBounds.remove(msg.id) }
+                }
                 val prevMsg = uiState.messages.getOrNull(index - 1)
                 val currentDateHeader = getFormattedDateHeader(msg.insertedAt)
                 val prevDateHeader = prevMsg?.let { getFormattedDateHeader(it.insertedAt) }
@@ -284,7 +368,7 @@ fun ChatRoomScreen(
                     isMine = msg.senderId == currentUser.id,
                     currentUserId = currentUser.id,
                     peerName = uiState.peerUser?.displayName,
-                    onReply = { viewModel.setReplyingTo(msg) },
+                    onReply = { replyTo(msg) },
                     onLongPress = { actionTarget = msg },
                     onMediaCached = { viewModel.refreshMessagesLocal() },
                     onError = { viewModel.clearStatusNote() },
@@ -293,10 +377,15 @@ fun ChatRoomScreen(
                     reaction = reactions[msg.id],
                     onResendImage = { file -> viewModel.sendAnnotatedImage(file) },
                     isReplyFocused = focusedMessageId == msg.id,
-                    modifier = Modifier.blur(
-                        radius = if (focusedMessageId != null && focusedMessageId != msg.id) 10.dp else 0.dp,
-                        edgeTreatment = BlurredEdgeTreatment.Unbounded
-                    )
+                    modifier = Modifier
+                        .bringIntoViewRequester(bringIntoViewRequester)
+                        .onGloballyPositioned { coordinates ->
+                            bubbleBounds[msg.id] = coordinates.boundsInRoot()
+                        }
+                        .blur(
+                            radius = if (focusedMessageId != null && focusedMessageId != msg.id) 10.dp else 0.dp,
+                            edgeTreatment = BlurredEdgeTreatment.Unbounded
+                        )
                 )
             }
         }
@@ -312,10 +401,7 @@ fun ChatRoomScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .blur(
-                    radius = if (focusedMessageId != null) 10.dp else 0.dp,
-                    edgeTreatment = BlurredEdgeTreatment.Unbounded
-                )
+                .onGloballyPositioned { inputBounds = it.boundsInRoot() }
         ) {
             ModernChatInputBar(
                 input = uiState.input,
@@ -349,13 +435,13 @@ fun ChatRoomScreen(
                     }
                 },
                 onCancelRecord = { viewModel.cancelVoiceRecording() },
-                onSendRecord = { viewModel.sendVoiceRecording() }
+                onSendRecord = { viewModel.sendVoiceRecording() },
+                focusRequester = inputFocusRequester
             )
         }
       }
 
-        // Menu aksi mengambang tepat di samping bubble yang dipilih (long-press):
-        // melengkung ke kiri untuk pesan sendiri, condong ke kanan untuk pesan lawan.
+        // Menu aksi berada di kiri untuk pesan sendiri dan di kanan untuk pesan lawan.
         AnimatedVisibility(
             visible = actionTarget != null,
             enter = fadeIn(),
@@ -371,17 +457,22 @@ fun ChatRoomScreen(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
-                        ) { actionTarget = null }
+                        ) {
+                            actionTarget = null
+                            viewModel.setReplyingTo(null)
+                        }
                 ) {
                     Box(
-                        modifier = Modifier
-                            .align(if (isMine) Alignment.CenterEnd else Alignment.CenterStart)
-                            .padding(horizontal = 16.dp)
+                        modifier = Modifier.align(if (isMine) Alignment.CenterStart else Alignment.CenterEnd)
                     ) {
                         MessageActionBar(
                             isMine = isMine,
                             onReact = { emoji ->
                                 reactions[target.id] = emoji
+                                actionTarget = null
+                            },
+                            onReply = {
+                                replyTo(target)
                                 actionTarget = null
                             },
                             onInfo = {
@@ -406,6 +497,7 @@ fun ChatRoomScreen(
         infoTarget?.let { target ->
             MessageInfoDialog(message = target, onDismiss = { infoTarget = null })
         }
+
     }
 }
 

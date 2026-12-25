@@ -201,8 +201,13 @@ class ChatsViewModel(
     }
 
     fun deleteCircle(circleId: String) {
+        val circle = _uiState.value.circles.find { it.id == circleId }
+        val peerId = circle
+            ?.takeIf { it.kind == "direct" || it.memberCount <= 2 }
+            ?.let { _uiState.value.peerMap[circleId]?.id }
+        val pendingPeerDeletes = api.beginDirectCircleDeletion(circleId, peerId)
+
         deletedCircleIds.add(circleId)
-        api.localStore.deleteCircleLocal(circleId)
         _uiState.update {
             it.copy(
                 circles = it.circles.filter { c -> c.id != circleId },
@@ -212,7 +217,9 @@ class ChatsViewModel(
             )
         }
         viewModelScope.launch {
-            api.deleteCircle(circleId).onFailure { err ->
+            api.deleteCircle(circleId, pendingPeerDeletes).onFailure { err ->
+                deletedCircleIds.remove(circleId)
+                refresh()
                 _uiState.update { it.copy(error = "Gagal hapus circle: ${err.message}") }
             }
         }

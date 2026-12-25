@@ -2,6 +2,7 @@ package com.jetamp.syndicate_app.ui.components
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Close
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PriorityHigh
+import androidx.compose.material.icons.filled.Reply
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -78,7 +81,30 @@ import java.io.File
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private val thumbnailBitmapCache = java.util.concurrent.ConcurrentHashMap<String, androidx.compose.ui.graphics.ImageBitmap>()
+private val thumbnailBitmapCache = object : LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(16 * 1024) {
+    override fun sizeOf(key: String, value: androidx.compose.ui.graphics.ImageBitmap): Int =
+        (value.asAndroidBitmap().allocationByteCount / 1024).coerceAtLeast(1)
+}
+
+private fun decodeThumbnail(path: String, targetDimension: Int): androidx.compose.ui.graphics.ImageBitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
+    if (maxDimension <= 0) return null
+
+    var sampleSize = 1
+    while (maxDimension / (sampleSize * 2) >= targetDimension) {
+        sampleSize *= 2
+    }
+
+    return BitmapFactory.decodeFile(
+        path,
+        BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+        }
+    )?.asImageBitmap()
+}
 
 /** Data kutipan balasan yang diparse dari header "[Balas ke: ...]". */
 private data class QuotedRef(
@@ -558,6 +584,20 @@ fun ModernMessageBubble(
                 .background(bubbleBrush, shape = bubbleShape)
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
+            if (quoted != null) {
+                QuotedPreview(
+                    api = api,
+                    quoted = quoted,
+                    isMine = isMine,
+                    label = when {
+                        quoted.senderId.isNotEmpty() && quoted.senderId == currentUserId -> "You"
+                        !peerName.isNullOrBlank() -> peerName
+                        else -> ""
+                    }
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+
             when {
                 isPing -> {
                     Row(
@@ -602,20 +642,6 @@ fun ModernMessageBubble(
                 }
 
                 else -> {
-                    if (quoted != null) {
-                        QuotedPreview(
-                            api = api,
-                            quoted = quoted,
-                            isMine = isMine,
-                            label = when {
-                                quoted.senderId.isNotEmpty() && quoted.senderId == currentUserId -> "You"
-                                !peerName.isNullOrBlank() -> peerName
-                                else -> ""
-                            }
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                    }
-
                     Text(
                         text = actualBody,
                         color = if (isMine) SyndicColors.PureWhite else SyndicColors.PureBlack,
@@ -729,7 +755,7 @@ private fun QuotedMediaThumb(
     modifier: Modifier = Modifier
 ) {
     val url = quoted.mediaUrl ?: return
-    var bitmap by remember(url) { mutableStateOf(thumbnailBitmapCache[url]) }
+    var bitmap by remember(url) { mutableStateOf(thumbnailBitmapCache.get(url)) }
 
     LaunchedEffect(url) {
         if (bitmap == null) {
@@ -747,20 +773,21 @@ private fun QuotedMediaThumb(
             )
             api.downloadMediaToLocal(synthetic).onSuccess { file ->
                 val bmp = withContext(Dispatchers.IO) {
-                    runCatching {
-                        BitmapFactory.decodeFile(
-                            file.absolutePath,
-                            BitmapFactory.Options().apply { inSampleSize = 4 }
-                        )?.asImageBitmap()
-                    }.getOrNull()
+                    runCatching { decodeThumbnail(file.absolutePath, 96) }.getOrNull()
                 }
                 if (bmp != null) {
-                    thumbnailBitmapCache[url] = bmp
+                    thumbnailBitmapCache.put(url, bmp)
                     bitmap = bmp
                 }
             }
         }
     }
+
+    val bitmapAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 140),
+        label = "quoted_thumbnail_fade"
+    )
 
     Box(
         modifier = modifier
@@ -774,7 +801,9 @@ private fun QuotedMediaThumb(
                 bitmap = bmp,
                 contentDescription = "Pratinjau foto",
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = bitmapAlpha }
             )
         } else {
             Icon(
@@ -789,30 +818,29 @@ private fun QuotedMediaThumb(
 
 private val REACT_EMOJIS = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
 
-/**
- * Menu aksi yang muncul di samping bubble saat ditekan lama. Sudut panel dibuat
- * asimetris: melengkung ke sisi bubble (kiri untuk pesan sendiri, kanan untuk
- * pesan lawan) plus sedikit condong agar terasa "mengarah" ke bubble.
- */
+/** Menu reaksi dan aksi independen yang disusun melengkung di sisi bubble. */
 @Composable
 fun MessageActionBar(
     isMine: Boolean,
     onReact: (String) -> Unit,
+    onReply: () -> Unit,
     onInfo: () -> Unit,
     onDeleteForMe: () -> Unit,
     onDeleteForEveryone: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val actionCount = if (isMine) 4 else 3
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
-        horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
+        horizontalAlignment = if (isMine) Alignment.Start else Alignment.End
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            REACT_EMOJIS.forEachIndexed { index, emoji ->
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val emojis = if (isMine) REACT_EMOJIS else REACT_EMOJIS.reversed()
+            emojis.forEach { emoji ->
                 Box(
                     modifier = Modifier
-                        .offset(y = if (index == 0 || index == REACT_EMOJIS.lastIndex) 5.dp else 0.dp)
                         .size(38.dp)
                         .shadow(5.dp, CircleShape)
                         .clip(CircleShape)
@@ -825,7 +853,10 @@ fun MessageActionBar(
             }
         }
 
+        SyndicDivider()
+
         val actions = buildList {
+            add(Triple(Icons.AutoMirrored.Filled.Reply, "Balas", onReply))
             add(Triple(Icons.Default.Info, "Info", onInfo))
             add(Triple(Icons.Default.Delete, "Hapus untuk saya", onDeleteForMe))
             if (isMine) {
@@ -834,14 +865,16 @@ fun MessageActionBar(
             add(Triple(Icons.Default.Close, "Tutup", onDismiss))
         }
         actions.forEachIndexed { index, (icon, label, action) ->
-            val distanceFromCenter = minOf(index, actionCount - 1 - index)
-            val curve = (distanceFromCenter * 10).dp
+            val distanceFromCenter = minOf(index, actions.lastIndex - index)
             MessageActionButton(
                 icon = icon,
                 label = label,
                 onClick = action,
                 danger = label.startsWith("Hapus"),
-                modifier = Modifier.offset(x = if (isMine) -curve else curve)
+                isMine = isMine,
+                modifier = Modifier.offset(
+                    x = (distanceFromCenter * 10 * if (isMine) 1f else -1f).dp
+                )
             )
         }
     }
@@ -853,6 +886,7 @@ private fun MessageActionButton(
     label: String,
     onClick: () -> Unit,
     danger: Boolean = false,
+    isMine: Boolean,
     modifier: Modifier = Modifier
 ) {
     val tint = if (danger) Color(0xFFDC2626) else SyndicColors.PureBlack
@@ -863,20 +897,138 @@ private fun MessageActionButton(
             .background(SyndicColors.PureWhite)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (isMine) Arrangement.Start else Arrangement.End
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(18.dp)
+        if (!isMine) {
+            Text(
+                text = label,
+                color = tint,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+        }
+        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
+        if (isMine) {
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = label,
+                color = tint,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
+private fun GalleryMediaThumbnail(
+    api: SyndicApiClient,
+    message: MessageItem,
+    mediaUrl: String,
+    mediaKey: String?,
+    index: Int,
+    onResend: ((File) -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val initialFile = if (index == 0) {
+        message.localPath?.let(::File)?.takeIf { it.exists() }
+    } else {
+        null
+    }
+    var localFile by remember(mediaUrl, mediaKey, message.localPath) { mutableStateOf(initialFile) }
+    var bitmap by remember(mediaUrl, mediaKey) {
+        mutableStateOf(
+            thumbnailBitmapCache.get(mediaUrl)
+                ?: initialFile?.let { thumbnailBitmapCache.get(it.absolutePath) }
         )
-        Spacer(modifier = Modifier.width(10.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium
+    }
+    var loading by remember(mediaUrl, mediaKey) { mutableStateOf(bitmap == null) }
+    var showFullViewer by remember(mediaUrl, mediaKey) { mutableStateOf(false) }
+
+    LaunchedEffect(mediaUrl, mediaKey) {
+        val file = localFile ?: api.downloadMediaToLocal(
+            message.copy(
+                id = "${message.id}_gallery_$index",
+                mediaUrl = mediaUrl,
+                mediaKey = mediaKey,
+                localPath = null
+            )
+        ).getOrElse {
+            loading = false
+            return@LaunchedEffect
+        }.also { localFile = it }
+
+        if (bitmap == null) {
+            val decoded = withContext(Dispatchers.IO) {
+                runCatching { decodeThumbnail(file.absolutePath, 240) }.getOrNull()
+            }
+            if (decoded != null) {
+                thumbnailBitmapCache.put(file.absolutePath, decoded)
+                thumbnailBitmapCache.put(mediaUrl, decoded)
+                bitmap = decoded
+            }
+        }
+        loading = false
+    }
+
+    val bitmapAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "gallery_thumbnail_fade"
+    )
+
+    Box(
+        modifier = modifier
+            .height(110.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(SyndicColors.SurfaceElevated)
+            .clickable(enabled = localFile != null) { showFullViewer = true },
+        contentAlignment = Alignment.Center
+    ) {
+        val currentBitmap = bitmap
+        if (currentBitmap != null) {
+            Image(
+                bitmap = currentBitmap,
+                contentDescription = message.fileName ?: "Foto",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = bitmapAlpha }
+            )
+        } else {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (loading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        color = SyndicColors.InkMuted,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = null,
+                        tint = SyndicColors.InkMuted,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (loading) "MEMUAT..." else "GAGAL MEMUAT",
+                    color = SyndicColors.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp
+                )
+            }
+        }
+    }
+
+    if (showFullViewer && localFile != null) {
+        FullScreenImageViewer(
+            file = localFile!!,
+            onDismiss = { showFullViewer = false },
+            onResend = onResend
         )
     }
 }
@@ -896,6 +1048,12 @@ private fun MediaMessageContent(
     val body = message.body.lowercase()
     val isImage = mime.startsWith("image/") || message.kind == "media" || message.mediaUrl != null || fileName.endsWith(".jpg") || fileName.endsWith(".png") || fileName.endsWith(".jpeg")
     val isUploading = message.id.startsWith("opt_")
+    val mediaUrls = remember(message.mediaUrl) {
+        message.mediaUrl?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+    }
+    val mediaKeys = remember(message.mediaKey) {
+        message.mediaKey?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+    }
 
     var localFile by remember(message.id, message.localPath) {
         mutableStateOf(message.localPath?.let { File(it) }?.takeIf { it.exists() })
@@ -904,47 +1062,34 @@ private fun MediaMessageContent(
     var showFullViewer by remember { mutableStateOf(false) }
 
     LaunchedEffect(message.id) {
-        if (isImage && localFile == null && message.mediaUrl != null && !isUploading) {
+        if (isImage && mediaUrls.size <= 1 && localFile == null && message.mediaUrl != null && !isUploading) {
             downloading = true
             api.downloadMediaToLocal(message).onSuccess {
                 localFile = it
-                onCached()
             }
             downloading = false
         }
     }
 
     var bitmap by remember(localFile?.absolutePath) {
-        mutableStateOf(localFile?.absolutePath?.let { thumbnailBitmapCache[it] })
+        mutableStateOf(localFile?.absolutePath?.let { thumbnailBitmapCache.get(it) })
     }
 
     LaunchedEffect(localFile?.absolutePath) {
         val file = localFile
-        if (isImage && file != null && bitmap == null) {
+        if (isImage && mediaUrls.size <= 1 && file != null && bitmap == null) {
             val path = file.absolutePath
-            val cached = thumbnailBitmapCache[path]
+            val cached = thumbnailBitmapCache.get(path)
             if (cached != null) {
                 bitmap = cached
             } else {
                 withContext(Dispatchers.IO) {
                     val bmp = runCatching {
-                        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeFile(path, boundsOpts)
-                        val targetDim = 240
-                        val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-                        var sampleSize = 1
-                        while (maxDim / (sampleSize * 2) >= targetDim) {
-                            sampleSize *= 2
-                        }
-                        val opts = BitmapFactory.Options().apply {
-                            inSampleSize = maxOf(2, sampleSize)
-                            inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
-                        }
-                        BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+                        decodeThumbnail(path, 240)
                     }.getOrNull()
 
                     if (bmp != null) {
-                        thumbnailBitmapCache[path] = bmp
+                        thumbnailBitmapCache.put(path, bmp)
                         withContext(Dispatchers.Main) {
                             bitmap = bmp
                         }
@@ -962,51 +1107,29 @@ private fun MediaMessageContent(
         )
     }
 
-    val mediaUrls = remember(message.mediaUrl) {
-        message.mediaUrl?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
-    }
-
     if (mediaUrls.size > 1) {
         Column(
             modifier = Modifier
-                .width(240.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = !isUploading) { showFullViewer = true },
+                .width(240.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            val chunks = mediaUrls.chunked(2)
-            chunks.forEach { rowUrls ->
+            mediaUrls.indices.chunked(2).forEach { rowIndices ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    rowUrls.forEach { _ ->
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(110.dp)
-                                .background(SyndicColors.SurfaceElevated),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            val currentBitmap = bitmap
-                            if (currentBitmap != null) {
-                                Image(
-                                    bitmap = currentBitmap,
-                                    contentDescription = "Stacked Photo",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                Text(
-                                    text = "FOTO (${mediaUrls.size})",
-                                    color = SyndicColors.InkMuted,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
+                    rowIndices.forEach { index ->
+                        GalleryMediaThumbnail(
+                            api = api,
+                            message = message,
+                            mediaUrl = mediaUrls[index],
+                            mediaKey = mediaKeys.getOrNull(index),
+                            index = index,
+                            onResend = onResend,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
+                    if (rowIndices.size == 1) Spacer(modifier = Modifier.weight(1f))
                 }
             }
         }

@@ -48,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -83,10 +85,24 @@ fun ModernChatInputBar(
     onOpenCamera: () -> Unit,
     onMicClick: () -> Unit = {},
     onCancelRecord: () -> Unit = {},
-    onSendRecord: () -> Unit = {}
+    onSendRecord: () -> Unit = {},
+    focusRequester: FocusRequester? = null
 ) {
     var textState by remember { mutableStateOf(input) }
     var showAttachmentMenu by remember { mutableStateOf(false) }
+    val replyPreview = when (replyingTo?.kind) {
+        "media" -> replyingTo.fileName?.takeIf { it.isNotBlank() }
+            ?: replyingTo.body.takeIf { it.isNotBlank() }
+            ?: "[Foto]"
+        "voice" -> "[Pesan Suara]"
+        "ping" -> "PING!!!"
+        else -> replyingTo?.body
+            ?.let { body ->
+                if (body.startsWith("[Balas ke:")) body.substringAfter("]\n").ifBlank { body } else body
+            }
+            ?.ifBlank { "[Pesan]" }
+            .orEmpty()
+    }
 
     // Sinkronkan hanya saat induk mengosongkan/mengisi input dari luar
     // (mis. setelah kirim, atau saat draft baru dimuat). Tidak memakai `input`
@@ -142,7 +158,7 @@ fun ModernChatInputBar(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = replyingTo.body.take(60),
+                        text = replyPreview.take(60),
                         color = SyndicColors.PureBlack,
                         fontSize = 12.sp,
                         maxLines = 1
@@ -266,6 +282,10 @@ fun ModernChatInputBar(
                 lineHeight = 19.sp,
                 fontFamily = FontFamily.SansSerif
             )
+            val textFieldModifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 19.dp)
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -288,9 +308,7 @@ fun ModernChatInputBar(
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences
                     ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 19.dp),
+                    modifier = textFieldModifier,
                     decorationBox = { innerTextField ->
                         if (textState.isEmpty()) {
                             Text(

@@ -444,11 +444,11 @@ fun MainRoot(
                                             if (selectedTab != page) selectedTab = page
                                         }
                                     }
-                                    // Tab terpilih -> pager: navigasi programatik menggeser halaman
-                                    // ke tab tujuan dengan animasi penuh.
+                                    // Tap bottom navigation berpindah langsung; animasi geser
+                                    // hanya dijalankan oleh gesture pengguna di HorizontalPager.
                                     LaunchedEffect(selectedTab) {
                                         if (pagerState.settledPage != selectedTab) {
-                                            pagerState.animateScrollToPage(selectedTab)
+                                            pagerState.scrollToPage(selectedTab)
                                         }
                                     }
 

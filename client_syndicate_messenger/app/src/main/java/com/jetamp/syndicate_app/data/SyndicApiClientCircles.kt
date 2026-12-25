@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -19,7 +20,10 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** Cari circle direct yang sudah dikenal untuk [peerId] tanpa memanggil jaringan. */
-internal fun SyndicApiClient.findCachedDirectCircle(peerId: String): CircleItem? = directCircleCache[peerId]
+internal fun SyndicApiClient.findCachedDirectCircle(peerId: String): CircleItem? {
+    if (pendingDirectCircleDeletes.containsKey(peerId)) return null
+    return directCircleCache[peerId]
+}
 
 internal suspend fun SyndicApiClient.listCircles(): Result<List<CircleItem>> = withContext(Dispatchers.IO) {
     runCatching {
@@ -57,9 +61,12 @@ internal suspend fun SyndicApiClient.listCircles(): Result<List<CircleItem>> = w
                 members = membersList
             )
         }
-        localStore.syncCircles(list)
-        rememberDirectCircles(list)
-        list
+        synchronized(circleDataLock) {
+            val activeCircles = list.filterNot { isCircleDeleted(it.id) }
+            localStore.syncCircles(activeCircles)
+            rememberDirectCircles(activeCircles)
+            activeCircles
+        }
     }
 }
 
@@ -86,6 +93,7 @@ internal suspend fun SyndicApiClient.createCircle(name: String, kind: String = "
 internal suspend fun SyndicApiClient.ensureDirectCircle(targetUserId: String): Result<CircleItem> =
     withContext(Dispatchers.IO) {
         runCatching {
+            pendingDirectCircleDeletes[targetUserId]?.await()
             val payload = JSONObject().apply { put("target_user_id", targetUserId) }
             val respJson = postJson("/api/circles/direct", payload, authenticated = true)
             val c = respJson.getJSONObject("circle")
@@ -112,18 +120,30 @@ internal suspend fun SyndicApiClient.addCircleMember(circleId: String, userId: S
         }
     }
 
-internal suspend fun SyndicApiClient.deleteCircle(circleId: String): Result<Unit> =
+internal suspend fun SyndicApiClient.deleteCircle(
+    circleId: String,
+    pendingPeerDeletes: Map<String, CompletableDeferred<Unit>> = emptyMap()
+): Result<Unit> =
     withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder().url("$baseUrl/api/circles/$circleId").delete().build()
-            val builder = req.newBuilder()
-            applyAuth(builder, true)
-            http.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 404) {
-                    error("HTTP ${resp.code}: ${resp.message}")
+        val result = try {
+            runCatching {
+                val req = Request.Builder().url("$baseUrl/api/circles/$circleId").delete().build()
+                val builder = req.newBuilder()
+                applyAuth(builder, true)
+                http.newCall(builder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 404) {
+                        error("HTTP ${resp.code}: ${resp.message}")
+                    }
                 }
+                synchronized(circleDataLock) {
+                    localStore.deleteCircleLocal(circleId)
+                    forgetDirectCircle(circleId)
+                }
+                Unit
             }
-            localStore.deleteCircleLocal(circleId)
-            Unit
+        } finally {
+            completeDirectCircleDeletion(pendingPeerDeletes)
         }
+        if (result.isFailure) restoreCircleAfterDeleteFailure(circleId)
+        result
     }

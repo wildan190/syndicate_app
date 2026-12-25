@@ -174,6 +174,7 @@ class ChatRoomViewModel(
     }
 
     private fun startWebSocket() {
+        wsManager?.disconnect()
         wsManager = api.connectCircleWebSocket(
             circleId = circleId,
             currentUserId = currentUser.id,
@@ -263,6 +264,7 @@ class ChatRoomViewModel(
     }
 
     private fun startPolling() {
+        pollingJob?.cancel()
         pollingJob = viewModelScope.launch {
             while (true) {
                 delay(15000)
@@ -272,6 +274,10 @@ class ChatRoomViewModel(
     }
 
     fun refreshMessagesLocal() {
+        if (api.isCircleDeleted(circleId)) {
+            _uiState.update { it.copy(messages = emptyList()) }
+            return
+        }
         val decrypted = getLocalDecryptedMessages(circleId)
         _uiState.update { it.copy(messages = decrypted) }
     }
@@ -279,10 +285,27 @@ class ChatRoomViewModel(
     suspend fun loadMessages() {
         // Ruang draft belum punya circle di server -> belum ada yang bisa dimuat.
         if (isDraft) return
+        if (api.isCircleDeleted(circleId)) {
+            withContext(Dispatchers.IO) {
+                synchronized(api.circleDataLock) {
+                    api.localStore.deleteCircleLocal(circleId)
+                }
+            }
+            _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+            return
+        }
         api.listMessages(circleId).onSuccess { list ->
+            if (api.isCircleDeleted(circleId)) {
+                _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+                return@onSuccess
+            }
             // Server terjangkau kembali -> catatan "time out" dibersihkan dan
             // pesan yang sebelumnya gagal dikirim dicoba ulang otomatis.
             autoRecoverFailedMessages()
+            if (api.isCircleDeleted(circleId)) {
+                _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+                return@onSuccess
+            }
             val decryptedList = list.map { msg ->
                 if (msg.body.startsWith("[E2EE:v1]")) {
                     msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
@@ -311,6 +334,10 @@ class ChatRoomViewModel(
                     unread.forEach { msg -> readAckFlow.tryEmit(msg.id) }
                 }
             }
+        }.onFailure {
+            if (api.isCircleDeleted(circleId)) {
+                _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+            }
         }
     }
 
@@ -330,6 +357,80 @@ class ChatRoomViewModel(
 
     fun setReplyingTo(message: MessageItem?) {
         _uiState.update { it.copy(replyingTo = message) }
+    }
+
+    private suspend fun resolveDirectPeerId(circleId: String): String? {
+        if (circle.kind != "direct") return null
+
+        circle.draftPeerId()?.let { return it }
+        circle.members.firstOrNull { it.id != currentUser.id }?.let { return it.id }
+        _uiState.value.peerUser?.id
+            ?.takeIf { it != currentUser.id }
+            ?.let { return it }
+        api.directPeerIdFor(circleId, currentUser.id)?.let { return it }
+
+        val contacts = _uiState.value.acceptedContacts.ifEmpty {
+            api.listContacts().getOrElse { emptyList() }.filter { it.status == "accepted" }
+        }
+        return contacts.firstNotNullOfOrNull { contact ->
+            val peer = if (contact.requester.id == currentUser.id) contact.recipient else contact.requester
+            peer.id.takeIf {
+                peer.id != currentUser.id &&
+                    (circle.name.equals(peer.displayName, ignoreCase = true) ||
+                        (peer.pin.isNotBlank() && circle.name.contains(peer.pin, ignoreCase = true)))
+            }
+        }
+    }
+
+    private suspend fun retryInRecoveredDirectCircle(
+        peerId: String,
+        failedCircleId: String,
+        text: String,
+        tempId: String,
+        tempMessage: MessageItem
+    ): Boolean {
+        val recoveredCircle = api.ensureDirectCircle(peerId).getOrElse { return false }
+        if (recoveredCircle.id == failedCircleId) return false
+
+        pollingJob?.cancel()
+        wsManager?.disconnect()
+        activeCircleId = recoveredCircle.id
+        isDraft = false
+        startPolling()
+        startWebSocket()
+
+        val recoveredMessage = tempMessage.copy(circleId = recoveredCircle.id)
+        withContext(Dispatchers.IO) {
+            api.localStore.deleteMessageLocal(tempId)
+            api.localStore.upsertMessages(listOf(recoveredMessage))
+        }
+        refreshMessagesLocal()
+
+        return api.sendMessage(
+            recoveredCircle.id,
+            SyndicCrypt.encryptE2EE(text, recoveredCircle.id)
+        ).fold(
+            onSuccess = {
+                withContext(Dispatchers.IO) {
+                    api.localStore.deleteMessageLocal(tempId)
+                }
+                loadMessages()
+                _uiState.update { it.copy(statusNote = null) }
+                true
+            },
+            onFailure = {
+                withContext(Dispatchers.IO) {
+                    api.localStore.upsertMessages(
+                        listOf(recoveredMessage.copy(deliveredAt = "failed"))
+                    )
+                }
+                refreshMessagesLocal()
+                _uiState.update {
+                    it.copy(statusNote = "Pesan gagal dikirim. Silakan coba lagi.")
+                }
+                true
+            }
+        )
     }
 
     fun sendMessage(customText: String? = null) {
@@ -392,17 +493,36 @@ class ChatRoomViewModel(
                     loadMessages()
                 }
                 .onFailure { err ->
-                    withContext(Dispatchers.IO) {
-                        val failedMsg = tempMessage.copy(deliveredAt = "failed")
-                        api.localStore.upsertMessages(listOf(failedMsg))
-                    }
-                    refreshMessagesLocal()
                     if (err.message?.contains("403") == true) {
-                        // Bukan lagi anggota circle (room basi). Sinkronkan ulang daftar
-                        // circle agar room invalid ini terpangkas dari penyimpanan lokal.
-                        api.listCircles()
-                        _uiState.update { it.copy(statusNote = "Anda bukan lagi anggota room ini.") }
+                        val peerId = resolveDirectPeerId(circleId)
+                        val recovered = peerId?.let {
+                            retryInRecoveredDirectCircle(
+                                peerId = it,
+                                failedCircleId = circleId,
+                                text = text,
+                                tempId = tempId,
+                                tempMessage = tempMessage
+                            )
+                        } ?: false
+                        if (!recovered) {
+                            withContext(Dispatchers.IO) {
+                                api.localStore.deleteMessageLocal(tempId)
+                            }
+                            refreshMessagesLocal()
+                            _uiState.update {
+                                it.copy(
+                                    input = rawText,
+                                    replyingTo = reply,
+                                    statusNote = "Pesan gagal dikirim. Silakan coba lagi."
+                                )
+                            }
+                        }
                     } else {
+                        withContext(Dispatchers.IO) {
+                            val failedMsg = tempMessage.copy(deliveredAt = "failed")
+                            api.localStore.upsertMessages(listOf(failedMsg))
+                        }
+                        refreshMessagesLocal()
                         _uiState.update { it.copy(statusNote = "time out") }
                     }
                 }

@@ -46,8 +46,14 @@ internal suspend fun SyndicApiClient.listMessages(circleId: String): Result<List
                     voiceStorageKey = meta?.optString("storage_key")?.takeIf { it.isNotEmpty() && it != "null" }
                 )
             }
-            localStore.upsertMessages(remote)
-            localStore.getMessages(circleId)
+            synchronized(circleDataLock) {
+                if (isCircleDeleted(circleId)) {
+                    emptyList()
+                } else {
+                    localStore.upsertMessages(remote)
+                    localStore.getMessages(circleId)
+                }
+            }
         }
     }
 
