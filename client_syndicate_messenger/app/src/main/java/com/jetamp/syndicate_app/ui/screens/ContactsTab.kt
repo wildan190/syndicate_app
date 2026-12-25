@@ -82,9 +82,12 @@ fun ContactsTab(
         state = contactsListState,
         modifier = Modifier
             .fillMaxSize()
-            .background(SyndicColors.PureWhite)
-            .imePadding()
+            // Padding inset diterapkan SEBELUM background agar area yang tersisa
+            // (di atas keyboard/nav bar) saja yang dicat putih; tidak ada lagi
+            // strip putih menempel pada IME.
             .navigationBarsPadding()
+            .imePadding()
+            .background(SyndicColors.PureWhite)
     ) {
         item {
             Row(

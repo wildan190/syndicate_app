@@ -8,43 +8,43 @@ defmodule SyndicCore.Repo.Migrations.SplitDirectChatsFromCircles do
       sehingga `messages.circle_id` lama cukup direinterpretasi sebagai room id;
     * `messages` menambah kolom `room_type` ('circle' | 'direct');
     * baris circle direct + circle_members-nya dihapus setelah dipindahkan.
+
+  SQL hanya memakai operator standar (join + `<`/`<>`) serta klausa
+  IF EXISTS/IF NOT EXISTS — tanpa agregat uuid (MIN/MAX), LEAST/GREATEST, atau
+  gen_random_uuid yang tidak tersedia di sebagian build Postgres.
   """
 
   use Ecto.Migration
 
   def up do
-    execute("""
-    CREATE TABLE direct_chats (
-      id uuid PRIMARY KEY,
-      user_a_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      user_b_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      inserted_at timestamp NOT NULL DEFAULT now(),
-      updated_at timestamp NOT NULL DEFAULT now()
-    )
-    """)
+    create_if_not_exists table(:direct_chats, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :user_a_id, references(:users, type: :binary_id, on_delete: :delete_all), null: false
+      add :user_b_id, references(:users, type: :binary_id, on_delete: :delete_all), null: false
 
-    execute("CREATE INDEX direct_chats_user_a_idx ON direct_chats (user_a_id)")
-    execute("CREATE INDEX direct_chats_user_b_idx ON direct_chats (user_b_id)")
-    execute("""
-    CREATE UNIQUE INDEX direct_chats_pair_idx
-    ON direct_chats (LEAST(user_a_id, user_b_id), GREATEST(user_a_id, user_b_id))
-    """)
+      timestamps(type: :utc_datetime_usec)
+    end
 
-    execute("ALTER TABLE messages ADD COLUMN room_type varchar NOT NULL DEFAULT 'circle'")
+    create_if_not_exists index(:direct_chats, [:user_a_id])
+    create_if_not_exists index(:direct_chats, [:user_b_id])
 
-    # Pindahkan circle direct -> direct_chats (id dipertahankan).
+    # Aplikasi menyimpan pasangan TERURUT (user_a < user_b), jadi satu unique
+    # index biasa cukup menjamin satu chat per pasangan user.
+    create_if_not_exists unique_index(:direct_chats, [:user_a_id, :user_b_id], name: :direct_chats_pair_idx)
+
+    execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS room_type varchar NOT NULL DEFAULT 'circle'")
+
+    # Pindahkan circle direct -> direct_chats (id sama; pasangan terurut via
+    # self-join dengan operator `<`, tanpa agregat uuid).
     execute("""
     INSERT INTO direct_chats (id, user_a_id, user_b_id, inserted_at, updated_at)
-    SELECT c.id,
-           MIN(m.user_id),
-           MAX(m.user_id),
-           COALESCE(c.inserted_at, now()),
-           COALESCE(c.updated_at, now())
+    SELECT c.id, m1.user_id, m2.user_id,
+           COALESCE(c.inserted_at, now()), COALESCE(c.updated_at, now())
     FROM circles c
-    JOIN circle_members m ON m.circle_id = c.id
-    WHERE c.kind = 'direct'
-    GROUP BY c.id, c.inserted_at, c.updated_at
-    HAVING COUNT(m.user_id) = 2 AND MIN(m.user_id) <> MAX(m.user_id)
+    JOIN circle_members m1 ON m1.circle_id = c.id
+    JOIN circle_members m2 ON m2.circle_id = c.id AND m2.user_id <> m1.user_id
+    WHERE c.kind = 'direct' AND m1.user_id < m2.user_id
+    ON CONFLICT (id) DO NOTHING
     """)
 
     # Pesan chat 2 orang sekarang menempel ke room direct (id sama).
@@ -60,8 +60,8 @@ defmodule SyndicCore.Repo.Migrations.SplitDirectChatsFromCircles do
     ON messages (room_type, circle_id, inserted_at)
     """)
 
-    # Hapus pesan direct yang rusak (circle direct dengan anggota != 2) lalu
-    # bersihkan baris circle direct & keanggotaannya.
+    # Hapus sisa pesan direct yang rusak (circle direct dengan anggota != 2),
+    # lalu bersihkan baris circle direct & keanggotaannya.
     execute("""
     DELETE FROM messages
     WHERE circle_id IN (SELECT id FROM circles WHERE kind = 'direct')
@@ -73,30 +73,30 @@ defmodule SyndicCore.Repo.Migrations.SplitDirectChatsFromCircles do
     """)
 
     execute("DELETE FROM circles WHERE kind = 'direct'")
-
-    # Puluhan templat lama memakai default 'group'; pastikan konsisten.
     execute("ALTER TABLE circles ALTER COLUMN kind SET DEFAULT 'group'")
   end
 
   def down do
     # Rollback best-effort: circle direct dibuat ulang dari direct_chats dan
-    # pesan direct dikembalikan sebagai pesan circle.
+    # pesan direct dikembalikan sebagai pesan circle. ID member dibangkitkan
+    # dari md5(...)::uuid agar tidak bergantung pada pgcrypto.
     execute("""
     INSERT INTO circles (id, name, kind, owner_id, max_members, inserted_at, updated_at)
-    SELECT dc.id, COALESCE(ua.display_name, ub.display_name, 'Direct'), 'direct',
+    SELECT dc.id, COALESCE(ua.display_name, 'Direct'), 'direct',
            dc.user_a_id, 2, dc.inserted_at, dc.updated_at
     FROM direct_chats dc
     JOIN users ua ON ua.id = dc.user_a_id
-    JOIN users ub ON ub.id = dc.user_b_id
     ON CONFLICT (id) DO NOTHING
     """)
 
     execute("""
     INSERT INTO circle_members (id, circle_id, user_id, role, joined_at, inserted_at, updated_at)
-    SELECT gen_random_uuid(), dc.id, dc.user_a_id, 'owner', dc.inserted_at, dc.inserted_at, dc.updated_at
+    SELECT md5(dc.id::text || dc.user_a_id::text)::uuid, dc.id, dc.user_a_id, 'owner',
+           dc.inserted_at, dc.inserted_at, dc.updated_at
     FROM direct_chats dc
     UNION ALL
-    SELECT gen_random_uuid(), dc.id, dc.user_b_id, 'member', dc.inserted_at, dc.inserted_at, dc.updated_at
+    SELECT md5(dc.id::text || dc.user_b_id::text)::uuid, dc.id, dc.user_b_id, 'member',
+           dc.inserted_at, dc.inserted_at, dc.updated_at
     FROM direct_chats dc
     """)
 
@@ -105,9 +105,14 @@ defmodule SyndicCore.Repo.Migrations.SplitDirectChatsFromCircles do
     WHERE circle_id IN (SELECT id FROM direct_chats)
     """)
 
-    execute("DROP TABLE IF EXISTS direct_chats")
-    execute("ALTER TABLE messages ADD CONSTRAINT messages_circle_id_fkey FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE")
+    execute("ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_circle_id_fkey")
+    execute("""
+    ALTER TABLE messages ADD CONSTRAINT messages_circle_id_fkey
+    FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
+    """)
+
     execute("DROP INDEX IF EXISTS messages_room_idx")
     execute("ALTER TABLE messages DROP COLUMN IF EXISTS room_type")
+    execute("DROP TABLE IF EXISTS direct_chats")
   end
 end

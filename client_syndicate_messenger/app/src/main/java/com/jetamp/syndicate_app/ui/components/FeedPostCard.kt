@@ -163,22 +163,17 @@ fun RenderPostContentWithMentions(content: String) {
 
 fun formatRelativeTime(isoTimestamp: String): String {
     if (isoTimestamp.isBlank()) return "Baru saja"
-    return runCatching {
-        val parser = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }
-        val date = parser.parse(isoTimestamp) ?: return isoTimestamp.take(10)
-        val diffMs = System.currentTimeMillis() - date.time
-        val minutes = diffMs / (1000 * 60)
-        val hours = minutes / 60
-        val days = hours / 24
+    val millis = parseIsoMillis(isoTimestamp) ?: return isoTimestamp.take(10)
+    val diffMs = System.currentTimeMillis() - millis
+    val minutes = diffMs / (1000 * 60)
+    val hours = minutes / 60
+    val days = hours / 24
 
-        when {
-            minutes < 1 -> "Baru saja"
-            minutes < 60 -> "${minutes}m"
-            hours < 24 -> "${hours}j"
-            days < 30 -> "${days}h"
-            else -> isoTimestamp.take(10)
-        }
-    }.getOrDefault(isoTimestamp.take(10))
+    return when {
+        minutes < 1 -> "Baru saja"
+        minutes < 60 -> "${minutes}m"
+        hours < 24 -> "${hours}j"
+        days < 30 -> "${days}h"
+        else -> isoTimestamp.take(10)
+    }
 }

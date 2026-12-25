@@ -312,7 +312,7 @@ fun ModernChatInputBar(
                     decorationBox = { innerTextField ->
                         if (textState.isEmpty()) {
                             Text(
-                                text = if (uploading) "MENGUNGGAH MEDIA..." else "Ketik pesan...",
+                                text = if (uploading) "MENGUNGGAH MEDIA..." else "Ketik pesan... (p = PING!!!)",
                                 style = fieldTextStyle.copy(color = SyndicColors.InkSubtle)
                             )
                         }

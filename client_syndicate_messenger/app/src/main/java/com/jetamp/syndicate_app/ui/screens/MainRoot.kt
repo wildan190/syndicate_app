@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.jetamp.syndicate_app.ui.screens
 
 import android.content.Context
@@ -18,10 +20,12 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -136,6 +140,10 @@ fun MainRoot(
     // jadi kehilangan jaringan tidak pernah mengeluarkan user dari sesi.
     val isOnline = rememberIsOnline()
 
+    // Keyboard virtual terlihat: bottom bar disembunyikan agar tidak ada bar putih
+    // "mengambang" menempel di atas IME pada tab dengan input (Kontak/Momen/Profil).
+    val isImeVisible = WindowInsets.isImeVisible
+
     // Cached Feed state
     var cachedFeedList by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
     var cachedFeedContacts by remember { mutableStateOf<List<ContactItem>>(emptyList()) }
@@ -203,12 +211,19 @@ fun MainRoot(
             // Tampilkan profil tersimpan lebih dulu supaya saat perangkat offline
             // (getProfile gagal) user TIDAK ter-logout keluar ke AuthScreen.
             api.cachedProfile()?.let { currentUser = it }
+        }
+        // Splash TIDAK menunggu jaringan: begitu profil cache (atau ketiadaan
+        // token) selesai dibaca, layar utama langsung dirender. getProfile tetap
+        // berjalan di belakang dan menyegarkan data begitu server terjangkau.
+        // Sebelumnya splash menunggu timeout OkHttp (~15 dtk) saat offline, yang
+        // terlihat seperti "stuck" setelah rotasi ke landscape.
+        isLoading = false
+        if (api.token != null) {
             api.getProfile().onSuccess {
                 currentUser = it
                 api.cacheProfile(it)
             }
         }
-        isLoading = false
     }
 
     // Simpan profil terbaru ke disk kapan pun berubah (login / update profil),
@@ -263,7 +278,11 @@ fun MainRoot(
             .fillMaxSize()
             .background(SyndicColors.Canvas)
     ) {
-        val isExpanded = maxWidth >= 720.dp
+        // Dua-panel (master-detail) hanya untuk layar LEBAR: tablet/foldable
+        // dalam orientasi LANDSCAPE (lebar > tinggi, >= 720dp). Tablet dalam
+        // PORTRAIT tetap satu container penuh — layout sempit-tinggi tidak cocok
+        // untuk daftar + panel chat berdampingan.
+        val isExpanded = maxWidth >= 720.dp && maxWidth > maxHeight
 
         Box(
             modifier = Modifier
@@ -392,7 +411,13 @@ fun MainRoot(
                                             }
                                         }
                                     }
-                                    SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
+                                    AnimatedVisibility(
+                                        visible = !isImeVisible,
+                                        enter = fadeIn() + expandVertically(),
+                                        exit = fadeOut() + shrinkVertically()
+                                    ) {
+                                        SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
+                                    }
                                 }
                             }
                             com.jetamp.syndicate_app.ui.theme.SyndicDivider(modifier = Modifier.fillMaxHeight().width(1.dp))
@@ -520,7 +545,13 @@ fun MainRoot(
                                     }
                                 }
 
-                                SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
+                                AnimatedVisibility(
+                                    visible = !isImeVisible,
+                                    enter = fadeIn() + expandVertically(),
+                                    exit = fadeOut() + shrinkVertically()
+                                ) {
+                                    SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
+                                }
                             }
 
                             // Ruang chat ditempatkan di level akar (bukan di dalam halaman

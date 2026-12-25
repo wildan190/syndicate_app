@@ -21,6 +21,7 @@ defmodule SyndicCore.Directs.DirectChat do
     |> cast(attrs, [:user_a_id, :user_b_id])
     |> validate_required([:user_a_id, :user_b_id])
     |> unique_constraint(:id)
+    |> unique_constraint([:user_a_id, :user_b_id], name: :direct_chats_pair_idx)
   end
 
   @doc "ID pengguna lawan bicara dalam chat ini."

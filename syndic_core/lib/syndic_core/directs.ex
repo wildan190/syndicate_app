@@ -29,12 +29,26 @@ defmodule SyndicCore.Directs do
             {:ok, preload_users(chat)}
 
           nil ->
+            # Simpan pasangan TERURUT (user_a < user_b) agar satu unique index
+            # (user_a_id, user_b_id) cukup menjamin satu chat per pasangan user,
+            # siapa pun yang memastikan chat-nya lebih dulu.
+            {low_id, high_id} =
+              if user_id <= target_user_id,
+                do: {user_id, target_user_id},
+                else: {target_user_id, user_id}
+
             %DirectChat{}
-            |> DirectChat.changeset(%{user_a_id: user_id, user_b_id: target_user_id})
+            |> DirectChat.changeset(%{user_a_id: low_id, user_b_id: high_id})
             |> Repo.insert()
             |> case do
               {:ok, chat} -> {:ok, preload_users(chat)}
-              {:error, %Ecto.Changeset{} = cs} -> {:error, cs}
+              {:error, %Ecto.Changeset{} = cs} ->
+                # Kemungkinan race dua perangkat memastikan chat yang sama:
+                # coba ambil kembali chat yang sudah ada.
+                case find_by_pair(user_id, target_user_id) do
+                  %DirectChat{} = chat -> {:ok, preload_users(chat)}
+                  nil -> {:error, cs}
+                end
               {:error, reason} -> {:error, reason}
             end
         end

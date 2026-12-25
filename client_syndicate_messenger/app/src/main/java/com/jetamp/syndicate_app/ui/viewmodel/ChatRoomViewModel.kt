@@ -625,6 +625,13 @@ class ChatRoomViewModel(
         if (rawText.isBlank() || _uiState.value.uploading) return
         typingSignalFlow.tryEmit(false)
 
+        // Shortcut PING!!!: cukup ketik "p" / "P" (non case-sensitive) lalu kirim.
+        // Berlaku untuk chat pribadi maupun circle (grup).
+        if (rawText.equals("p", ignoreCase = true)) {
+            sendPingShortcut()
+            return
+        }
+
         val reply = _uiState.value.replyingTo
         val text = if (reply != null) {
             // Format kutipan: [Balas ke: senderId|kind|mediaUrl|mediaKey|preview]
@@ -665,7 +672,7 @@ class ChatRoomViewModel(
                 localPath = null,
                 deliveredAt = null,
                 readAt = null,
-                insertedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
             )
 
             withContext(Dispatchers.IO) {
@@ -794,6 +801,17 @@ class ChatRoomViewModel(
         }
     }
 
+    /**
+     * PING!!! via shortcut ketikan "p"/"P": input & mode balasan dibersihkan lebih
+     * dulu (PING tidak membawa konteks balasan), lalu dispatch PING seperti biasa.
+     * Bila pengiriman gagal, input tidak dikembalikan menjadi teks "p" — cukup
+     * catatan status yang ditampilkan; pengguna bisa menekan ulang tombol PING.
+     */
+    private fun sendPingShortcut() {
+        _uiState.update { it.copy(input = "", replyingTo = null) }
+        sendPing(onPingSent = {})
+    }
+
     private fun compressImageForUpload(inputFile: File): File {
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -904,7 +922,7 @@ class ChatRoomViewModel(
                 mimeType = result.mimeType,
                 sizeBytes = result.sizeBytes,
                 localPath = result.file.absolutePath,
-                insertedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).format(java.util.Date()),
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso(),
                 durationMs = result.durationMs,
                 waveform = result.waveform
             )
@@ -966,7 +984,7 @@ class ChatRoomViewModel(
                 localPath = cachedFile.absolutePath,
                 deliveredAt = null,
                 readAt = null,
-                insertedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
             )
 
             withContext(Dispatchers.IO) {
@@ -1034,7 +1052,7 @@ class ChatRoomViewModel(
                 localPath = primaryLocalPath,
                 deliveredAt = null,
                 readAt = null,
-                insertedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
             )
 
             withContext(Dispatchers.IO) {
@@ -1101,7 +1119,7 @@ class ChatRoomViewModel(
                 localPath = file.absolutePath,
                 deliveredAt = null,
                 readAt = null,
-                insertedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
             )
 
             withContext(Dispatchers.IO) {
