@@ -3,14 +3,15 @@ package com.jetamp.syndicate_app.ui.components
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,10 +33,12 @@ import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SwipeableCircleRow(
     api: SyndicApiClient,
     circle: CircleItem,
+    currentUserId: String,
     peerUser: ContactUser?,
     lastMessage: MessageItem?,
     hasUnread: Boolean,
@@ -47,7 +50,7 @@ fun SwipeableCircleRow(
     onPreviewEnd: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
-    val actionWidthPx = with(LocalDensity.current) { 216.dp.toPx() }
+    val actionWidthPx = with(LocalDensity.current) { 176.dp.toPx() }
     var offsetX by remember(circle.id) { mutableFloatStateOf(0f) }
     val animatedOffsetX by animateFloatAsState(
         targetValue = offsetX,
@@ -76,70 +79,47 @@ fun SwipeableCircleRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
-            .background(SyndicColors.SurfaceElevated)
+            .background(SyndicColors.GlassStrong)
     ) {
+        // Aksi tersembunyi di bawah baris — hanya muncul saat digeser.
+        // Tidak ada tombol PIN/ARSIP/HAPUS yang terlihat tanpa swipe.
         Row(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .width(216.dp)
+                .width(176.dp)
                 .fillMaxHeight()
         ) {
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(SyndicColors.SurfaceElevated)
-                    .clickable {
-                        offsetX = 0f
-                        onPin()
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (circle.isPinned) "UNPIN" else "PIN",
-                    color = SyndicColors.PureBlack,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .background(SyndicColors.InkMuted)
-                    .clickable {
+                    .background(Color(0xFF1B7783))
+                    .combinedClickable(onClick = {
                         offsetX = 0f
                         onArchive()
-                    },
+                    }),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = if (circle.isArchived) "AKTIF" else "ARSIP",
-                    color = SyndicColors.PureWhite,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Default.Archive, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Text(if (circle.isArchived) "PULIHKAN" else "ARSIP", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
             }
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(SyndicColors.PureBlack)
-                    .clickable {
+                    .background(Color(0xFFB23F55))
+                    .combinedClickable(onClick = {
                         offsetX = 0f
                         onDelete()
-                    },
+                    }),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "HAPUS",
-                    color = SyndicColors.PureWhite,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Default.Delete, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Text("HAPUS", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
@@ -147,7 +127,7 @@ fun SwipeableCircleRow(
             modifier = Modifier
                 .offset { IntOffset(animatedOffsetX.roundToInt(), 0) }
                 .fillMaxWidth()
-                .background(if (hasUnread) Color(0xFFFAFAFA) else SyndicColors.PureWhite)
+                .background(if (hasUnread) Color(0xFF1B344E) else Color(0xFF101D30))
                 .pointerInput(circle.id) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
@@ -158,28 +138,22 @@ fun SwipeableCircleRow(
                         }
                     )
                 }
-                .pointerInput(circle.id) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        var longPressed = false
-                        val longPressJob = scope.launch {
-                            kotlinx.coroutines.delay(350)
-                            longPressed = true
-                            onPreviewStart()
-                        }
-                        val up = waitForUpOrCancellation()
-                        longPressJob.cancel()
-                        if (longPressed) {
+                .combinedClickable(
+                    onLongClick = {
+                        onPreviewStart()
+                        scope.launch {
+                            kotlinx.coroutines.delay(400)
                             onPreviewEnd()
-                        } else if (up != null && down.id == up.id) {
-                            if (offsetX < 0f) {
-                                offsetX = 0f
-                            } else {
-                                onOpen()
-                            }
+                        }
+                    },
+                    onClick = {
+                        if (offsetX < 0f) {
+                            offsetX = 0f
+                        } else {
+                            onOpen()
                         }
                     }
-                }
+                )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -203,7 +177,7 @@ fun SwipeableCircleRow(
                     ) {
                         Text(
                             text = titleName,
-                            color = SyndicColors.PureBlack,
+                            color = SyndicColors.Ice,
                             fontWeight = if (hasUnread) FontWeight.Black else FontWeight.SemiBold,
                             fontSize = 15.sp,
                             maxLines = 1
@@ -212,7 +186,7 @@ fun SwipeableCircleRow(
                             Spacer(modifier = Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
-                                    .background(SyndicColors.PureBlack, SyndicShapes.Pill)
+                                    .background(SyndicColors.Accent, SyndicShapes.Pill)
                                     .padding(horizontal = 7.dp, vertical = 2.dp)
                             ) {
                                 Text(
@@ -228,7 +202,7 @@ fun SwipeableCircleRow(
                     if (timeLabel.isNotEmpty()) {
                         Text(
                             text = timeLabel,
-                            color = if (hasUnread) SyndicColors.PureBlack else SyndicColors.InkSubtle,
+                            color = if (hasUnread) SyndicColors.Ice else SyndicColors.MutedIce,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             fontWeight = if (hasUnread) FontWeight.Bold else FontWeight.Normal
@@ -241,28 +215,35 @@ fun SwipeableCircleRow(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = lastMsgText,
-                        color = when {
-                            isPingPreview -> Color(0xFFDC2626)
-                            hasUnread -> SyndicColors.PureBlack
-                            else -> SyndicColors.InkMuted
-                        },
-                        fontWeight = if (hasUnread || isPingPreview) FontWeight.Bold else FontWeight.Normal,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        if (lastMessage?.senderId == currentUserId) {
+                            ReadStatusIndicator(
+                                message = lastMessage,
+                                modifier = Modifier.padding(end = 5.dp)
+                            )
+                        }
+                        Text(
+                            text = lastMsgText,
+                            color = when {
+                                isPingPreview -> Color(0xFFDC2626)
+                                hasUnread -> SyndicColors.Ice
+                                else -> SyndicColors.MutedIce
+                            },
+                            fontWeight = if (hasUnread || isPingPreview) FontWeight.Bold else FontWeight.Normal,
+                            fontSize = 13.sp,
+                            maxLines = 1
+                        )
+                    }
 
                     if (!isDirect) {
                         Box(
                             modifier = Modifier
-                                .background(SyndicColors.SurfaceElevated, SyndicShapes.Pill)
+                                .background(SyndicColors.Glass, SyndicShapes.Pill)
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
                                 text = "${circle.memberCount} MBR",
-                                color = SyndicColors.PureBlack,
+                                color = SyndicColors.Ice,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold

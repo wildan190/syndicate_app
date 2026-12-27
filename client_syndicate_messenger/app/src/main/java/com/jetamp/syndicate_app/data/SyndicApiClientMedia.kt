@@ -23,8 +23,14 @@ internal suspend fun SyndicApiClient.uploadMedia(file: File, fileName: String, m
         runCatching {
             val mediaType = mimeType.toMediaType()
             val rawBytes = file.readBytes()
-            val decryptedBytes = SyndicCrypt.decryptBytes(rawBytes)
-            val body = decryptedBytes.toRequestBody(mediaType)
+            val name = file.name
+            val isPlaintext = name.startsWith("cam_") ||
+                              name.startsWith("anno_") ||
+                              name.startsWith("annotated_") ||
+                              name.startsWith("opt_") ||
+                              !file.absolutePath.contains("media_cache")
+            val bytesToSend = if (isPlaintext) rawBytes else SyndicCrypt.decryptBytes(rawBytes)
+            val body = bytesToSend.toRequestBody(mediaType)
             val multipart = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", fileName, body)

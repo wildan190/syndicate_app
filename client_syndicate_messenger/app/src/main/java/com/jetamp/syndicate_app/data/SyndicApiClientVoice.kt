@@ -62,14 +62,15 @@ internal suspend fun SyndicApiClient.sendVoiceMessage(
     waveform: List<Int>,
     sizeBytes: Long,
     mimeType: String,
-    localPath: String
-): Result<Unit> = withContext(Dispatchers.IO) {
+    localPath: String,
+    label: String? = null
+): Result<MessageItem> = withContext(Dispatchers.IO) {
     runCatching {
-        val label = "Pesan Suara (${formatVoiceDuration(durationMs)})"
+        val messageLabel = label ?: "Pesan Suara (${formatVoiceDuration(durationMs)})"
         val waveformArr = org.json.JSONArray().apply { waveform.forEach { put(it) } }
         val payload = JSONObject().apply {
             put("kind", "voice")
-            put("body", label)
+            put("body", messageLabel)
             put("metadata", JSONObject().apply {
                 put("storage_key", storageKey)
                 put("media_key", aesKeyBase64)
@@ -88,7 +89,7 @@ internal suspend fun SyndicApiClient.sendVoiceMessage(
             circleId = m.optString("room_id", m.optString("circle_id", circleId)).ifEmpty { circleId },
             senderId = m.getString("sender_id"),
             kind = "voice",
-            body = label,
+            body = messageLabel,
             mediaKey = aesKeyBase64,
             mimeType = mimeType,
             sizeBytes = sizeBytes,
@@ -97,10 +98,11 @@ internal suspend fun SyndicApiClient.sendVoiceMessage(
             durationMs = durationMs,
             waveform = waveform,
             iv = ivBase64,
-            voiceStorageKey = storageKey
+            voiceStorageKey = storageKey,
+            localPaths = listOf(localPath)
         )
         localStore.upsertMessages(listOf(item))
-        Unit
+        item
     }
 }
 

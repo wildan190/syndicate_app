@@ -9,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,6 +28,7 @@ import com.jetamp.syndicate_app.ui.components.FeedShareDialog
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicSectionHeader
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 @Composable
 fun FeedTab(
@@ -42,7 +44,9 @@ fun FeedTab(
     var feedList by remember(feed) {
         mutableStateOf(feed.ifEmpty { api.localStore.getFeed() })
     }
-    var contactsList by remember(acceptedContacts) { mutableStateOf(acceptedContacts) }
+    var contactsList by remember(acceptedContacts) {
+        mutableStateOf(acceptedContacts.ifEmpty { api.localStore.getCachedContacts().filter { it.status == "accepted" } })
+    }
     var draft by remember { mutableStateOf("") }
     var sharingPost by remember { mutableStateOf<FeedItem?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -74,8 +78,14 @@ fun FeedTab(
     }
 
     LaunchedEffect(Unit) {
-        if (!isLoaded || feed.isEmpty()) {
-            refresh()
+        feedList = api.localStore.getFeed()
+        contactsList = api.localStore.getCachedContacts().filter { it.status == "accepted" }
+        if (isLoaded || feed.isNotEmpty()) onFeedUpdated(feedList, contactsList)
+    }
+
+    LaunchedEffect(api) {
+        api.localStore.changes.collect {
+            feedList = api.localStore.getFeed()
         }
     }
 
@@ -97,15 +107,17 @@ fun FeedTab(
         state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .background(SyndicColors.PureWhite),
-        contentPadding = PaddingValues(vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .background(Color.Transparent),
+        contentPadding = PaddingValues(top = 14.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             SyndicSectionHeader(
                 title = "Momen",
                 trailing = "Feed"
             )
+        }
+        item {
             FeedCreatorBox(
                 api = api,
                 currentUser = currentUser,
@@ -114,14 +126,28 @@ fun FeedTab(
                 onDraftChange = { draft = it.take(250) },
                 errorMsg = error,
                 onPublish = {
-                    scope.launch {
-                        api.publishFeed(draft.trim())
-                            .onSuccess {
-                                draft = ""
-                                refresh()
-                            }
-                            .onFailure { error = it.message }
-                    }
+                    val content = draft.trim()
+                    if (content.isEmpty()) return@FeedCreatorBox
+                    val localId = "local_feed_${java.util.UUID.randomUUID()}"
+                    val optimistic = FeedItem(
+                        id = localId,
+                        authorId = currentUser.id,
+                        authorPin = currentUser.pin,
+                        authorDisplayName = currentUser.displayName,
+                        authorAvatarUrl = currentUser.avatarUrl,
+                        content = content,
+                        mediaUrl = null,
+                        publishedAt = java.time.Instant.now().toString()
+                    )
+                    api.localStore.upsertFeed(listOf(optimistic))
+                    feedList = api.localStore.getFeed()
+                    api.localStore.enqueueOperation(
+                        "feed_publish",
+                        JSONObject().put("content", content).put("local_id", localId),
+                        "feed_publish_$localId"
+                    )
+                    draft = ""
+                    error = "Momen tersimpan lokal · sinkronisasi berjalan"
                 }
             )
         }
@@ -149,7 +175,14 @@ fun FeedTab(
                     post = post,
                     onLike = {
                         scope.launch {
-                            api.toggleFeedLike(post.id).onSuccess { refresh() }
+                            val desiredLiked = !feedList.firstOrNull { it.id == post.id }?.likedByMe.orFalse()
+                            api.localStore.updateFeedLike(post.id, desiredLiked)
+                            feedList = api.localStore.getFeed()
+                            api.localStore.enqueueOperation(
+                                "feed_like",
+                                JSONObject().put("post_id", post.id).put("liked", desiredLiked),
+                                "feed_like_${post.id}"
+                            )
                         }
                     },
                     onShare = { sharingPost = post }
@@ -158,3 +191,5 @@ fun FeedTab(
         }
     }
 }
+
+private fun Boolean?.orFalse(): Boolean = this ?: false

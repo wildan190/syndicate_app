@@ -35,6 +35,8 @@ defmodule SyndicCore.MixProject do
       {:jason, "~> 1.4"},
       {:bandit, "~> 1.5"},
       {:oban, "~> 2.17"},
+      {:pigeon, "~> 2.0"},
+      {:goth, "~> 1.4"},
       {:pbkdf2_elixir, "~> 2.2"},
       {:req, "~> 0.5"}
     ]

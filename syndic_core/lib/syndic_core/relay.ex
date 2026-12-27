@@ -88,11 +88,24 @@ defmodule SyndicCore.Relay do
           {:error, :forbidden}
         else
           now = DateTime.utc_now()
+          sender = Repo.get(User, msg.sender_id)
+
+          receipt_enabled? =
+            (actor.read_receipts_enabled and sender) && sender.read_receipts_enabled
 
           updates =
             case ack_type do
-              "read" -> %{delivered_at: msg.delivered_at || now, read_at: now}
-              _ -> %{delivered_at: msg.delivered_at || now}
+              "read" ->
+                %{
+                  delivered_at: msg.delivered_at || now,
+                  read_at: if(receipt_enabled?, do: now, else: nil)
+                }
+
+              _ ->
+                %{
+                  delivered_at: msg.delivered_at || now,
+                  read_at: if(receipt_enabled?, do: msg.read_at, else: nil)
+                }
             end
 
           result =

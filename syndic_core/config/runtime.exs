@@ -1,5 +1,13 @@
 import Config
 
+if service_account_json = System.get_env("FCM_SERVICE_ACCOUNT_JSON") do
+  project_id = System.get_env("FCM_PROJECT_ID") || "syndicate-messenger"
+
+  config :syndic_core, :fcm,
+    credentials: Jason.decode!(service_account_json),
+    project_id: project_id
+end
+
 if System.get_env("PHX_SERVER") do
   config :syndic_core, SyndicCoreWeb.Endpoint, server: true
 end

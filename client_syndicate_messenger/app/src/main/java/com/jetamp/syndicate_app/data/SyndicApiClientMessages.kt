@@ -1,6 +1,7 @@
 package com.jetamp.syndicate_app.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONObject
@@ -42,7 +43,13 @@ internal suspend fun SyndicApiClient.listMessages(
                 if (isCircleDeleted(circleId)) {
                     emptyList()
                 } else {
-                    localStore.upsertMessages(remote)
+                    // Read reset cutoff while holding the same lock as local delete.
+                    // Otherwise a slow GET started before delete could repopulate
+                    // the just-cleared room after a quick reopen.
+                    val visibleRemote = if (roomType == "direct") {
+                        localStore.messagesAfterDirectReset(circleId, remote)
+                    } else remote
+                    localStore.upsertMessages(visibleRemote)
                     localStore.getMessages(roomType, circleId)
                 }
             }
@@ -53,15 +60,26 @@ internal suspend fun SyndicApiClient.sendMessage(
     roomType: String,
     circleId: String,
     body: String
-): Result<Unit> =
+): Result<MessageItem> =
     withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply {
                 put("kind", "text")
                 put("body", body)
             }
-            postJson("${roomPathPrefix(roomType)}/$circleId/messages", payload, authenticated = true)
-            Unit
+            val response = postJson("${roomPathPrefix(roomType)}/$circleId/messages", payload, authenticated = true)
+            val message = response.getJSONObject("message")
+            MessageItem(
+                id = message.getString("id"),
+                roomType = message.optString("room_type", roomType).ifEmpty { roomType },
+                circleId = message.optString("room_id", message.optString("circle_id", circleId)).ifEmpty { circleId },
+                senderId = message.getString("sender_id"),
+                kind = message.optString("kind", "text").ifEmpty { "text" },
+                body = message.optString("body", body),
+                deliveredAt = message.optString("delivered_at").takeIf { it.isNotBlank() && it != "null" },
+                readAt = message.optString("read_at").takeIf { it.isNotBlank() && it != "null" },
+                insertedAt = message.optString("inserted_at", java.time.Instant.now().toString())
+            )
         }
     }
 
@@ -76,8 +94,23 @@ internal suspend fun SyndicApiClient.sendPing(roomType: String, circleId: String
 internal suspend fun SyndicApiClient.ackMessage(messageId: String, ackType: String = "read"): Result<Unit> =
     withContext(Dispatchers.IO) {
         runCatching {
-            val payload = JSONObject().apply { put("ack_type", ackType) }
-            postJson("/api/messages/$messageId/ack", payload, authenticated = true)
+            suspend fun sendAck(type: String) {
+                val payload = JSONObject().apply { put("ack_type", type) }
+                val response = postJson("/api/messages/$messageId/ack", payload, authenticated = true)
+                val message = response.optJSONObject("message")
+                localStore.updateMessageAcknowledgement(
+                    messageId,
+                    message?.optString("delivered_at")?.takeUnless { it.isBlank() || it == "null" },
+                    message?.optString("read_at")?.takeUnless { it.isBlank() || it == "null" }
+                )
+            }
+            if (ackType == "read") {
+                // Delivery must be observed before read. Keeping the two server
+                // ACKs separate lets senders see gray double-checks before blue.
+                sendAck("delivered")
+                delay(250)
+            }
+            sendAck(ackType)
             Unit
         }
     }
@@ -85,15 +118,11 @@ internal suspend fun SyndicApiClient.ackMessage(messageId: String, ackType: Stri
 internal suspend fun SyndicApiClient.deleteMessage(messageId: String): Result<Unit> =
     withContext(Dispatchers.IO) {
         runCatching {
-            val req = Request.Builder().url("$baseUrl/api/messages/$messageId").delete().build()
-            val builder = req.newBuilder()
-            applyAuth(builder, true)
-            http.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 404) {
-                    error("HTTP ${resp.code}: ${resp.message}")
-                }
-            }
-            localStore.deleteMessageLocal(messageId)
+            localStore.enqueueOperation(
+                "message_delete",
+                JSONObject().put("message_id", messageId),
+                "message_delete_$messageId"
+            )
             Unit
         }
     }

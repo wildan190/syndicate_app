@@ -39,7 +39,9 @@ defmodule SyndicCoreWeb.PinController do
         conn |> put_status(:forbidden) |> json(%{error: "contact_blocked"})
 
       {:error, %Ecto.Changeset{} = changeset} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: ErrorJSON.translate_errors(changeset)})
     end
   end
 
@@ -113,6 +115,7 @@ defmodule SyndicCoreWeb.PinController do
           %{
             id: c.id,
             status: c.status,
+            blocked_by_id: c.blocked_by_id,
             accepted_at: c.accepted_at,
             requester: Privacy.public_user(c.requester, viewer),
             recipient: Privacy.public_user(c.recipient, viewer)

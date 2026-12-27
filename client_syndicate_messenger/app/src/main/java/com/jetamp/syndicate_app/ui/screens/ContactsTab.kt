@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.jetamp.syndicate_app.ui.screens
 
 import androidx.compose.foundation.background
@@ -58,7 +60,8 @@ fun ContactsTab(
 ) {
     val clipboard = LocalClipboardManager.current
     val viewModel: ContactsViewModel = viewModel(
-        factory = ContactsViewModelFactory(api)
+        key = "contacts_${currentUser.id}",
+        factory = ContactsViewModelFactory(api, currentUser)
     )
     val uiState by viewModel.uiState.collectAsState()
 
@@ -87,44 +90,53 @@ fun ContactsTab(
             // strip putih menempel pada IME.
             .navigationBarsPadding()
             .imePadding()
-            .background(SyndicColors.PureWhite)
+            .background(Color.Transparent),
+        contentPadding = PaddingValues(bottom = 108.dp)
     ) {
         item {
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp)
-                    .shadow(4.dp, SyndicShapes.Card)
+                    .padding(horizontal = 16.dp, vertical = 18.dp)
+                    .shadow(12.dp, SyndicShapes.Card)
                     .clip(SyndicShapes.Card)
-                    .background(SyndicColors.PureWhite)
-                    .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
-                    .padding(18.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .background(Color(0xFF12233A))
+                    .padding(horizontal = 18.dp, vertical = 20.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "PIN SYNDIC SAYA",
-                        color = SyndicColors.InkMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 1.6.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = currentUser.pin,
-                        color = SyndicColors.PureBlack,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 24.sp,
-                        letterSpacing = 3.sp
+                Box(
+                    Modifier.align(Alignment.TopEnd).offset(x = 18.dp, y = (-20).dp)
+                        .size(104.dp).background(Color(0x241B8CFF), SyndicShapes.Pill)
+                )
+                Box(
+                    Modifier.align(Alignment.BottomEnd).offset(x = 4.dp, y = 18.dp)
+                        .size(56.dp).background(Color(0x323D6EDB), SyndicShapes.Pill)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "KODE KONTAK",
+                            color = Color(0xFF82BFFF),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 2.sp
+                        )
+                        Spacer(modifier = Modifier.height(7.dp))
+                        Text(
+                            text = currentUser.pin,
+                            color = Color.White,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 25.sp,
+                            letterSpacing = 3.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text("Bagikan kode ini agar teman bisa menemukanmu", color = SyndicColors.MutedIce, fontSize = 10.sp)
+                    }
+                    SyndicOutlinedButton(
+                        text = "SALIN PIN",
+                        onClick = { clipboard.setText(AnnotatedString(currentUser.pin)) }
                     )
                 }
-                SyndicOutlinedButton(
-                    text = "SALIN PIN",
-                    onClick = {
-                        clipboard.setText(AnnotatedString(currentUser.pin))
-                    }
-                )
             }
         }
 
@@ -132,7 +144,7 @@ fun ContactsTab(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(SyndicColors.PureWhite)
+                    .background(Color.Transparent)
                     .padding(16.dp)
             ) {
                 SyndicTextField(
@@ -145,10 +157,10 @@ fun ContactsTab(
                 // Tombol selalu tampil agar user bisa mencari PIN lagi kapan saja (termasuk
                 // setelah hasil sebelumnya muncul). Aktif hanya saat 8 karakter terisi.
                 Spacer(modifier = Modifier.height(8.dp))
-                SyndicOutlinedButton(
+                SyndicButton(
                     text = if (uiState.isLoading) "MENCARI..." else "CARI PIN",
-                    onClick = { viewModel.lookupPin() },
-                    enabled = uiState.pinQuery.length == 8 && !uiState.isLoading,
+                    onClick = { if (uiState.pinQuery.length == 8) viewModel.lookupPin() },
+                    enabled = !uiState.isLoading,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -160,8 +172,8 @@ fun ContactsTab(
                             .fillMaxWidth()
                             .shadow(3.dp, SyndicShapes.Card)
                             .clip(SyndicShapes.Card)
-                            .background(SyndicColors.PureWhite)
-                            .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
+                            .background(SyndicColors.GlassStrong)
+                            .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Card)
                             .padding(14.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -176,7 +188,7 @@ fun ContactsTab(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = found.displayName,
-                                    color = SyndicColors.PureBlack,
+                                    color = SyndicColors.Ice,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp
                                 )
@@ -204,7 +216,7 @@ fun ContactsTab(
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = uiState.statusMsg!!,
-                        color = SyndicColors.PureBlack,
+                        color = SyndicColors.Ice,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp
                     )
@@ -238,12 +250,12 @@ fun ContactsTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = item.requester.displayName,
-                            color = SyndicColors.PureBlack,
+                            color = SyndicColors.Ice,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = "PIN: ${item.requester.pin}",
-                            color = SyndicColors.InkMuted,
+                            color = SyndicColors.MutedIce,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp
                         )
@@ -269,7 +281,7 @@ fun ContactsTab(
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                         .shadow(6.dp, SyndicShapes.Pill)
                         .clip(SyndicShapes.Pill)
-                        .background(SyndicColors.PureBlack)
+                        .background(SyndicColors.GlassStrong)
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.End
@@ -337,7 +349,7 @@ fun ContactsTab(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(SyndicColors.Surface)
+                    .background(Color.Transparent)
                     .padding(16.dp)
             ) {
                 SyndicTextField(
@@ -403,33 +415,22 @@ fun ContactsTab(
                         .fillMaxWidth()
                         .background(
                             when {
-                                isSelected -> Color(0xFFE4E4E7)
-                                isBlocked -> SyndicColors.SurfaceElevated
-                                else -> SyndicColors.PureWhite
+                                isSelected -> Color(0xE0335678)
+                                isBlocked -> SyndicColors.Glass
+                                else -> SyndicColors.GlassStrong
                             }
                         )
-                        .border(
-                            width = if (isSelected) 1.5.dp else 0.dp,
-                            color = if (isSelected) SyndicColors.PureBlack else Color.Transparent,
-                            shape = SyndicShapes.Small
-                        )
-                        .pointerInput(item.id) {
-                            detectTapGestures(
-                                onLongPress = { selectedContactItem = item },
-                                onTap = {
-                                    if (selectedContactItem != null) {
-                                        selectedContactItem = null
-                                    } else if (!isBlocked) {
-                                        // Bila circle direct sudah dikenal, buka langsung.
-                                        // Bila belum, buka ruang "draft": circle baru benar-benar
-                                        // dibuat saat pesan pertama dikirim, sehingga tidak ada
-                                        // chat kosong yang muncul di daftar.
-                                        val cached = api.findCachedDirectCircle(peer.id)
-                                        onOpenDirectChat(cached ?: draftDirectCircle(peer))
-                                    }
+                        .combinedClickable(
+                            onLongClick = { selectedContactItem = item },
+                            onClick = {
+                                if (selectedContactItem != null) {
+                                    selectedContactItem = null
+                                } else if (!isBlocked) {
+                                    val cached = api.findCachedDirectCircle(peer.id)
+                                    onOpenDirectChat(cached ?: draftDirectCircle(peer))
                                 }
-                            )
-                        }
+                            }
+                        )
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -445,7 +446,7 @@ fun ContactsTab(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = peer.displayName,
-                                color = if (isBlocked) SyndicColors.InkMuted else SyndicColors.PureBlack,
+                                color = if (isBlocked) SyndicColors.MutedIce else SyndicColors.Ice,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )
@@ -462,7 +463,7 @@ fun ContactsTab(
                         }
                         Text(
                             text = "PIN: ${peer.pin}",
-                            color = SyndicColors.InkMuted,
+                            color = SyndicColors.MutedIce,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp
                         )
@@ -470,10 +471,17 @@ fun ContactsTab(
 
                     if (!isBlocked) {
                         SyndicPresenceDot(peer.presence)
-                    } else {
+                    } else if (item.blockedById == currentUser.id) {
                         SyndicOutlinedButton(
                             text = "BUKA BLOKIR",
                             onClick = { viewModel.unblockContact(item.id) }
+                        )
+                    } else {
+                        Text(
+                            text = "DIBLOKIR",
+                            color = SyndicColors.InkSubtle,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
                         )
                     }
                 }

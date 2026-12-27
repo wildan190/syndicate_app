@@ -44,7 +44,17 @@ defmodule SyndicCore.Accounts.User do
     attrs_with_seen = Map.put_new(attrs, "last_seen_at", now)
 
     user
-    |> cast(attrs_with_seen, [:display_name, :bio_status, :avatar_url, :presence, :last_seen_at, :read_receipts_enabled, :last_seen_privacy, :presence_privacy, :bio_privacy])
+    |> cast(attrs_with_seen, [
+      :display_name,
+      :bio_status,
+      :avatar_url,
+      :presence,
+      :last_seen_at,
+      :read_receipts_enabled,
+      :last_seen_privacy,
+      :presence_privacy,
+      :bio_privacy
+    ])
     |> validate_length(:display_name, min: 1, max: 50)
     |> validate_length(:bio_status, max: 160)
     |> validate_inclusion(:presence, @valid_presences)
@@ -53,7 +63,9 @@ defmodule SyndicCore.Accounts.User do
     |> validate_inclusion(:bio_privacy, @valid_privacy)
   end
 
-  defp put_password_hash(%Ecto.Changeset{valid?: true, changes: %{password: password}} = changeset) do
+  defp put_password_hash(
+         %Ecto.Changeset{valid?: true, changes: %{password: password}} = changeset
+       ) do
     put_change(changeset, :password_hash, Pbkdf2.hash_pwd_salt(password))
   end
 

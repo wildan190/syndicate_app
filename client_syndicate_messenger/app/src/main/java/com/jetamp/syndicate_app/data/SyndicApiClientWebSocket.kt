@@ -197,13 +197,18 @@ class SyndicWebSocketManager(
 class SyndicPresenceSocket(private val api: SyndicApiClient) {
     private var webSocket: okhttp3.WebSocket? = null
     private var keepAliveJob: Job? = null
+    private var currentUserId: String = ""
+    private val joinedTopics = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    fun start() {
-        if (keepAliveJob?.isActive == true) return
+    fun start(userId: String) {
+        if (keepAliveJob?.isActive == true && currentUserId == userId) return
+        stop()
+        currentUserId = userId
         keepAliveJob = CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             while (isActive) {
                 runCatching { ensureConnected() }
-                delay(15_000)
+                runCatching { joinCachedRooms() }
+                delay(5_000)
             }
         }
     }
@@ -213,6 +218,17 @@ class SyndicPresenceSocket(private val api: SyndicApiClient) {
         keepAliveJob = null
         webSocket?.close(1000, "Logout")
         webSocket = null
+        joinedTopics.clear()
+        currentUserId = ""
+    }
+
+    /** Force a fresh Phoenix session when the process returns from background. */
+    fun reconnect() {
+        val previous = webSocket
+        webSocket = null
+        joinedTopics.clear()
+        previous?.close(1000, "Foreground refresh")
+        runCatching { ensureConnected() }
     }
 
     private fun ensureConnected() {
@@ -222,21 +238,85 @@ class SyndicPresenceSocket(private val api: SyndicApiClient) {
             .replace("http://", "ws://")
             .replace("https://", "wss://") +
             "/socket/websocket?token=$t&device_id=${api.deviceId}"
-        webSocket = api.http.newWebSocket(
+        val opened = api.http.newWebSocket(
             okhttp3.Request.Builder().url(wsUrl).build(),
             object : okhttp3.WebSocketListener() {
+                override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) {
+                    if (this@SyndicPresenceSocket.webSocket !== webSocket) return
+                    joinTopic(webSocket, "user:$currentUserId")
+                    joinCachedRooms(webSocket)
+                }
+
+                override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
+                    runCatching {
+                        val obj = JSONObject(text)
+                        val topic = obj.optString("topic")
+                        val event = obj.optString("event")
+                        val parts = topic.split(':', limit = 2)
+                        if (parts.size == 2 && (parts[0] == "circle" || parts[0] == "direct") &&
+                            event in setOf("new_message", "message_sent", "message_acked", "message_deleted", "ping_dispatched", "broadcast")) {
+                            val payload = obj.optJSONObject("payload")
+                            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                                if (parts[0] == "direct" && event in setOf("new_message", "message_sent", "ping_dispatched")) {
+                                    // An incoming message makes a locally hidden direct room visible again.
+                                    // Refresh the room row first so SQLite can render it in Chats immediately.
+                                    api.listCircles()
+                                    api.localStore.unhideDirectLocal(parts[1])
+                                }
+                                if (event == "message_deleted") {
+                                    val messageId = payload?.optString("message_id").orEmpty()
+                                    if (messageId.isNotBlank()) api.localStore.hideMessage(messageId, parts[1])
+                                }
+                                if (event == "new_message" || event == "message_sent" || event == "ping_dispatched") {
+                                    val messageId = payload?.optString("message_id").orEmpty()
+                                    val senderId = payload?.optString("sender_id").orEmpty()
+                                    if (messageId.isNotBlank() && senderId.isNotBlank() && senderId != currentUserId) {
+                                        api.ackMessage(messageId, "delivered")
+                                    }
+                                }
+                                api.listMessages(parts[0], parts[1])
+                            }
+                        }
+                    }
+                }
+
                 override fun onClosed(webSocket: okhttp3.WebSocket, code: Int, reason: String) {
-                    markDisconnected()
+                    markDisconnected(webSocket)
                 }
 
                 override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) {
-                    markDisconnected()
+                    markDisconnected(webSocket)
                 }
             }
         )
+        webSocket = opened
     }
 
-    private fun markDisconnected() {
-        webSocket = null
+    private fun joinCachedRooms() {
+        webSocket?.let(::joinCachedRooms)
+    }
+
+    private fun joinCachedRooms(socket: okhttp3.WebSocket) {
+        if (currentUserId.isNotBlank()) joinTopic(socket, "user:$currentUserId")
+        api.localStore.getCircles().forEach { joinTopic(socket, "circle:${it.id}") }
+        api.localStore.getDirectRooms().forEach { joinTopic(socket, "direct:${it.id}") }
+    }
+
+    private fun joinTopic(socket: okhttp3.WebSocket, topic: String) {
+        if (topic in joinedTopics) return
+        val payload = JSONObject().apply {
+            put("topic", topic)
+            put("event", "phx_join")
+            put("payload", JSONObject())
+            put("ref", "${System.nanoTime()}")
+        }
+        if (socket.send(payload.toString())) joinedTopics.add(topic)
+    }
+
+    private fun markDisconnected(socket: okhttp3.WebSocket) {
+        if (webSocket === socket) {
+            webSocket = null
+            joinedTopics.clear()
+        }
     }
 }

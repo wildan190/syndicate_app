@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     // URI gambar yang dikirim dari galeri/aplikasi lain (menu "Bagikan / Kirim ke").
     // Diangkat sebagai state Compose agar MainRoot bisa langsung mengolahnya.
     private var incomingShare by mutableStateOf<List<Uri>>(emptyList())
+    private var openContactInvitations by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Penanganan Android 12 Splash Screen API (Kompatibel dengan Android 11+)
@@ -46,6 +47,7 @@ class MainActivity : ComponentActivity() {
         }
 
         readShareIntent(intent)
+        openContactInvitations = intent?.getStringExtra("notification_destination") == "contacts"
 
         val api = SyndicApiClient(applicationContext)
 
@@ -54,7 +56,9 @@ class MainActivity : ComponentActivity() {
                 MainRoot(
                     api = api,
                     incomingShare = incomingShare,
-                    onShareConsumed = { incomingShare = emptyList() }
+                    onShareConsumed = { incomingShare = emptyList() },
+                    openContactsRequest = openContactInvitations,
+                    onOpenContactsConsumed = { openContactInvitations = false }
                 )
             }
         }
@@ -66,6 +70,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         readShareIntent(intent)
+        openContactInvitations = intent.getStringExtra("notification_destination") == "contacts"
     }
 
     private fun readShareIntent(intent: Intent?) {

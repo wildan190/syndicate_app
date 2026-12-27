@@ -18,7 +18,7 @@ defmodule SyndicCoreWeb.CircleChannel do
   def join("direct:" <> direct_id, _payload, socket) do
     user = socket.assigns.current_user
 
-    if Directs.participant?(direct_id, user.id) do
+    if Directs.allowed_participant?(direct_id, user.id) do
       {:ok, assign(socket, :room_type, "direct") |> assign(:room_id, direct_id)}
     else
       {:error, %{reason: "forbidden"}}

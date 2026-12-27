@@ -32,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Delete
@@ -71,7 +72,9 @@ import androidx.compose.ui.window.Dialog
 import com.jetamp.syndicate_app.BuildConfig
 import com.jetamp.syndicate_app.data.ContactUser
 import com.jetamp.syndicate_app.data.SyndicApiClient
+import com.jetamp.syndicate_app.data.SyndicCrypt
 import com.jetamp.syndicate_app.data.UserProfile
+import com.jetamp.syndicate_app.data.cacheProfile
 import com.jetamp.syndicate_app.data.clearAvatar
 import com.jetamp.syndicate_app.data.downloadAvatarToLocal
 import com.jetamp.syndicate_app.data.listContacts
@@ -95,6 +98,13 @@ import java.io.File
 
 /** Resolusi bitmap hasil crop foto profil (persegi). */
 private const val AVATAR_OUT_PX = 720f
+
+private enum class ProfileSection(val title: String, val subtitle: String) {
+    IDENTITY("Identitas", "Nama tampilan, bio, dan foto profil"),
+    PRESENCE("Status", "Atur status aktif yang terlihat kontak"),
+    PRIVACY("Privasi", "Kontrol laporan dibaca dan visibilitas"),
+    ACCOUNT("Akun", "Endpoint, sesi, dan keluar")
+}
 
 /**
  * Halaman Profil — ditulis ulang total: kartu identitas yang rapi, penyuntingan foto
@@ -120,6 +130,7 @@ fun ProfileTab(
     var savingProfile by remember { mutableStateOf(false) }
     var removingPhoto by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
+    var profileSection by remember { mutableStateOf<ProfileSection?>(null) }
 
     // Foto yang baru dipilih, lalu dikirim ke dialog penyunting.
     var editorBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -157,20 +168,26 @@ fun ProfileTab(
     var bioFocused by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentUser.id) {
-        api.listContacts().onSuccess { list ->
-            acceptedContacts = list
+        fun updateFromCache() {
+            acceptedContacts = api.localStore.getCachedContacts()
                 .filter { it.status == "accepted" }
                 .map { if (it.requester.id == currentUser.id) it.recipient else it.requester }
                 .filter { it.id != currentUser.id }
                 .distinctBy { it.id }
         }
+        updateFromCache()
+        api.localStore.changes.collect { updateFromCache() }
     }
 
     // Unduh foto profil ke berkas lokal (IO), lalu set state.
     LaunchedEffect(avatarUrl) {
         val url = avatarUrl
-        if (!url.isNullOrBlank()) {
+        if (url?.startsWith("local://") == true) {
+            avatarFile = File(url.removePrefix("local://")).takeIf { it.exists() }
+        } else if (!url.isNullOrBlank()) {
             api.downloadAvatarToLocal(url).onSuccess { avatarFile = it }
+        } else {
+            avatarFile = null
         }
     }
 
@@ -203,26 +220,26 @@ fun ProfileTab(
 
     fun uploadCropped(cropped: Bitmap) {
         scope.launch {
-            statusMsg = "Mengunggah foto profil..."
+            statusMsg = "Foto profil tersimpan lokal · sinkronisasi berjalan"
             savingProfile = true
             runCatching {
                 val file = withContext(Dispatchers.IO) {
-                    val out = File(context.cacheDir, "avatar_crop_${System.currentTimeMillis()}.jpg")
+                    val out = File(api.localStore.mediaCacheDir, "avatar_pending_${java.util.UUID.randomUUID()}.jpg")
                     out.outputStream().use { cropped.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                     out
                 }
-                val uploaded = api.uploadMedia(file, "avatar.jpg", "image/jpeg").getOrThrow()
-                val updated = api.updateProfile(
-                    displayName.trim(),
-                    bioStatus.trim(),
-                    presence,
-                    avatarUrl = uploaded.mediaUrl
-                ).getOrThrow()
                 avatarFile = file
-                avatarUrl = updated.avatarUrl
-                onProfileUpdated(updated)
+                api.localStore.enqueueOperation(
+                    "profile_avatar_upload",
+                    org.json.JSONObject().put("local_path", file.absolutePath),
+                    "profile_avatar_upload"
+                )
+                val optimistic = currentUser.copy(avatarUrl = "local://${file.absolutePath}")
+                avatarUrl = optimistic.avatarUrl
+                onProfileUpdated(optimistic)
+                api.cacheProfile(optimistic)
             }.onSuccess {
-                statusMsg = "Foto profil berhasil diperbarui."
+                statusMsg = "Foto profil tersimpan lokal · sinkronisasi berjalan"
             }.onFailure {
                 statusMsg = "Gagal unggah foto: ${it.message}"
             }
@@ -231,19 +248,13 @@ fun ProfileTab(
     }
 
     fun removeAvatar() {
-        scope.launch {
-            removingPhoto = true
-            statusMsg = "Menghapus foto profil..."
-            api.clearAvatar()
-                .onSuccess { updated ->
-                    avatarFile = null
-                    avatarUrl = null
-                    onProfileUpdated(updated)
-                    statusMsg = "Foto profil dihapus."
-                }
-                .onFailure { statusMsg = "Gagal menghapus foto: ${it.message}" }
-            removingPhoto = false
-        }
+        avatarFile = null
+        avatarUrl = null
+        val updated = currentUser.copy(avatarUrl = null)
+        onProfileUpdated(updated)
+        api.cacheProfile(updated)
+        api.localStore.enqueueOperation("profile_clear_avatar", org.json.JSONObject(), "profile_clear_avatar")
+        statusMsg = "Foto profil dihapus lokal · sinkronisasi berjalan"
     }
 
     /** Simpan perubahan profil (auto-save). Nilai default = state terkini. */
@@ -259,23 +270,37 @@ fun ProfileTab(
     ) {
         scope.launch {
             savingProfile = true
-            api.updateProfile(
+            val updated = currentUser.copy(
                 displayName = name.trim(),
                 bioStatus = bio.trim(),
-                presence = pres,
+                presence = pres.lowercase(),
                 avatarUrl = avatarUrl,
                 readReceiptsEnabled = receipts,
                 bioPrivacy = bioPriv,
                 presencePrivacy = presPriv,
                 lastSeenPrivacy = lastSeenPriv
-            ).onSuccess { updated ->
-                savedName = name.trim()
-                savedBio = bio.trim()
-                onProfileUpdated(updated)
-                statusMsg = message
-            }.onFailure {
-                statusMsg = "Gagal menyimpan: ${it.message}"
-            }
+            )
+            savedName = name.trim()
+            savedBio = bio.trim()
+            presence = pres
+            pendingPresence = pres
+            onProfileUpdated(updated)
+            api.cacheProfile(updated)
+            api.localStore.enqueueOperation(
+                "profile_update",
+                org.json.JSONObject().apply {
+                    put("display_name", updated.displayName)
+                    put("bio_status", updated.bioStatus)
+                    put("presence", updated.presence)
+                    updated.avatarUrl?.takeUnless { it.startsWith("local://") }?.let { put("avatar_url", it) }
+                    put("read_receipts_enabled", updated.readReceiptsEnabled)
+                    put("bio_privacy", updated.bioPrivacy)
+                    put("presence_privacy", updated.presencePrivacy)
+                    put("last_seen_privacy", updated.lastSeenPrivacy)
+                },
+                "profile_update"
+            )
+            statusMsg = message.takeIf { it.isNotBlank() }?.let { "$it (tersimpan lokal)" }
             savingProfile = false
         }
     }
@@ -346,7 +371,7 @@ fun ProfileTab(
 
     // ---- Dialog Presensi (radio tunggal) ----
     if (showPresenceDialog) {
-        SyndicSheetDialog(title = "Status Presensi", onDismiss = { showPresenceDialog = false }) {
+        SyndicSheetDialog(title = "Status", onDismiss = { showPresenceDialog = false }) {
             presences.forEach { (code, label) ->
                 RadioOptionRow(
                     label = label,
@@ -361,7 +386,7 @@ fun ProfileTab(
                     val chosen = pendingPresence
                     presence = chosen
                     showPresenceDialog = false
-                    saveProfile(pres = chosen, message = "Status presensi disimpan.")
+                    saveProfile(pres = chosen, message = "Status disimpan.")
                 }
             )
         }
@@ -388,7 +413,7 @@ fun ProfileTab(
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = "PENGECUALIAN KONTAK",
-                    color = SyndicColors.InkMuted,
+                    color = SyndicColors.MutedIce,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 10.sp,
                     letterSpacing = 1.4.sp
@@ -398,7 +423,7 @@ fun ProfileTab(
                 if (acceptedContacts.isEmpty()) {
                     Text(
                         text = "Belum ada kontak terhubung.",
-                        color = SyndicColors.InkMuted,
+                        color = SyndicColors.MutedIce,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp
                     )
@@ -425,7 +450,7 @@ fun ProfileTab(
                                     modifier = Modifier
                                         .size(18.dp)
                                         .clip(SyndicShapes.Small)
-                                        .background(if (checked) SyndicColors.PureBlack else SyndicColors.PureWhite)
+                                        .background(if (checked) SyndicColors.Accent else SyndicColors.Glass)
                                         .border(1.dp, SyndicColors.Border, SyndicShapes.Small),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -435,8 +460,8 @@ fun ProfileTab(
                                 }
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column {
-                                    Text(text = contact.displayName, color = SyndicColors.PureBlack, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(text = "PIN: ${contact.pin}", color = SyndicColors.InkMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                    Text(text = contact.displayName, color = SyndicColors.Ice, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(text = "PIN: ${contact.pin}", color = SyndicColors.MutedIce, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
                                 }
                             }
                         }
@@ -462,10 +487,11 @@ fun ProfileTab(
                     privacyDialogField = null
 
                     if (value == "contacts_except") {
-                        scope.launch {
-                            api.updatePrivacyExceptions(field, exSet.toList())
-                                .onFailure { statusMsg = "Gagal simpan pengecualian: ${it.message}" }
-                        }
+                        api.localStore.enqueueOperation(
+                            "privacy_exceptions",
+                            org.json.JSONObject().put("field", field).put("excluded_user_ids", org.json.JSONArray(exSet.toList())),
+                            "privacy_exceptions_$field"
+                        )
                     }
                     saveProfile(message = "Privasi ${privacyFieldLabel(field)} disimpan.")
                 }
@@ -476,19 +502,21 @@ fun ProfileTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(SyndicColors.PureWhite)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .imePadding()
+            .padding(bottom = 86.dp)
     ) {
         Spacer(modifier = Modifier.height(12.dp))
 
+        if (profileSection == null) {
         // ---------- Kartu identitas ----------
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
-                .syndicSurface(SyndicShapes.Card, SyndicColors.PureWhite, 4.dp, SyndicColors.Border)
+                .syndicSurface(SyndicShapes.Card, SyndicColors.GlassStrong, 4.dp, SyndicColors.GlassBorder)
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -497,8 +525,8 @@ fun ProfileTab(
                     modifier = Modifier
                         .size(84.dp)
                         .clip(CircleShape)
-                        .background(SyndicColors.SurfaceElevated)
-                        .border(1.dp, SyndicColors.Border, CircleShape)
+                        .background(SyndicColors.Glass)
+                        .border(1.dp, SyndicColors.GlassBorder, CircleShape)
                         .clickable(enabled = !savingProfile && !removingPhoto) { showPhotoMenu = true },
                     contentAlignment = Alignment.Center
                 ) {
@@ -520,7 +548,7 @@ fun ProfileTab(
                             contentAlignment = Alignment.Center
                         ) {
                             CircularProgressIndicator(
-                                color = SyndicColors.PureBlack,
+                            color = SyndicColors.Ice,
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(22.dp)
                             )
@@ -532,8 +560,8 @@ fun ProfileTab(
                         .align(Alignment.BottomEnd)
                         .size(26.dp)
                         .clip(CircleShape)
-                        .background(SyndicColors.PureBlack)
-                        .border(2.dp, SyndicColors.PureWhite, CircleShape)
+                        .background(SyndicColors.Accent)
+                        .border(2.dp, SyndicColors.GlassStrong, CircleShape)
                         .clickable(enabled = !savingProfile && !removingPhoto) { showPhotoMenu = true },
                     contentAlignment = Alignment.Center
                 ) {
@@ -551,7 +579,7 @@ fun ProfileTab(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = displayName.ifBlank { "Tanpa nama" },
-                    color = SyndicColors.PureBlack,
+                    color = SyndicColors.Ice,
                     fontWeight = FontWeight.Bold,
                     fontSize = 18.sp
                 )
@@ -559,13 +587,13 @@ fun ProfileTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .background(SyndicColors.SurfaceElevated, SyndicShapes.Pill)
-                            .border(1.dp, SyndicColors.Border, SyndicShapes.Pill)
+                            .background(SyndicColors.Glass, SyndicShapes.Pill)
+                            .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Pill)
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
                             text = "PIN: ${currentUser.pin}",
-                            color = SyndicColors.InkMuted,
+                            color = SyndicColors.Ice,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             letterSpacing = 0.5.sp
@@ -577,10 +605,31 @@ fun ProfileTab(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = currentUser.email,
-                    color = SyndicColors.InkSubtle,
+                    color = SyndicColors.MutedIce,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
                 )
+            }
+        }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier.size(42.dp).clip(CircleShape)
+                        .background(SyndicColors.Glass)
+                        .clickable { profileSection = null },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali ke profil", tint = SyndicColors.Ice)
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(profileSection!!.title, color = SyndicColors.Ice, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(profileSection!!.subtitle, color = SyndicColors.MutedIce, fontSize = 12.sp)
+                }
             }
         }
 
@@ -589,129 +638,156 @@ fun ProfileTab(
         if (statusMsg != null) {
             Text(
                 text = statusMsg!!,
-                color = SyndicColors.PureBlack,
+                color = SyndicColors.Ice,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .clip(SyndicShapes.Field)
-                    .background(SyndicColors.SurfaceElevated)
+                    .background(SyndicColors.Glass)
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
 
-        // ---------- Identitas ----------
-        SyndicSectionHeader(title = "Identitas", trailing = if (savingProfile) "MENYIMPAN…" else null)
-        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-            SyndicTextField(
-                value = displayName,
-                onValueChange = { displayName = it },
-                label = "Nama Tampilan",
-                placeholder = "Nama Anda",
-                modifier = Modifier.onFocusChanged { st ->
-                    if (nameFocused && !st.isFocused && displayName.trim() != savedName) {
-                        saveProfile(message = "Nama diperbarui.")
+        if (profileSection == null) {
+            Spacer(modifier = Modifier.height(26.dp))
+            Text(
+                "PREFERENSI",
+                color = SyndicColors.MutedIce,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.8.sp,
+                modifier = Modifier.padding(start = 20.dp, bottom = 12.dp)
+            )
+            ProfileSection.entries.forEach { section ->
+                ProfileMenuItem(section = section, onClick = { profileSection = section })
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            SyndicOutlinedButton(
+                text = "Keluar dari akun",
+                onClick = onLogout,
+                borderColor = Color(0xFFDC626F),
+                leadingIcon = Icons.AutoMirrored.Filled.Logout,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+        } else {
+            val sectionCard = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                .clip(SyndicShapes.Card).background(SyndicColors.GlassStrong).padding(20.dp)
+            when (profileSection!!) {
+                ProfileSection.IDENTITY -> Column(
+                    modifier = sectionCard,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clip(SyndicShapes.Field)
+                            .background(SyndicColors.Glass).clickable { showPhotoMenu = true }.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(48.dp).clip(CircleShape).background(SyndicColors.Glass)) {
+                            if (avatarImage != null) Image(avatarImage!!, "Foto profil", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            else SyndicMonogram(displayName, presence, 48.dp)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Foto profil", color = SyndicColors.Ice, fontWeight = FontWeight.SemiBold)
+                            Text("Ketuk untuk mengganti atau menghapus", color = SyndicColors.MutedIce, fontSize = 11.sp)
+                        }
+                        Icon(Icons.Filled.PhotoCamera, null, tint = SyndicColors.Ice, modifier = Modifier.size(19.dp))
                     }
-                    nameFocused = st.isFocused
+                    SyndicTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = "Nama tampilan",
+                        placeholder = "Nama Anda",
+                        modifier = Modifier.onFocusChanged { st ->
+                            if (nameFocused && !st.isFocused && displayName.trim() != savedName) saveProfile(message = "")
+                            nameFocused = st.isFocused
+                        }
+                    )
+                    SyndicTextField(
+                        value = bioStatus,
+                        onValueChange = { bioStatus = it },
+                        label = "Bio",
+                        placeholder = "Tulis status singkat",
+                        modifier = Modifier.onFocusChanged { st ->
+                            if (bioFocused && !st.isFocused && bioStatus.trim() != savedBio) saveProfile(message = "Status bio diperbarui.")
+                            bioFocused = st.isFocused
+                        }
+                    )
+                    if (savingProfile) Text("Menyimpan…", color = SyndicColors.MutedIce, fontSize = 11.sp)
                 }
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            SyndicTextField(
-                value = bioStatus,
-                onValueChange = { bioStatus = it },
-                label = "Status Bio",
-                placeholder = "Tersedia / Sibuk...",
-                modifier = Modifier.onFocusChanged { st ->
-                    if (bioFocused && !st.isFocused && bioStatus.trim() != savedBio) {
-                        saveProfile(message = "Status bio diperbarui.")
-                    }
-                    bioFocused = st.isFocused
-                }
-            )
-        }
-
-        // ---------- Presensi ----------
-        SyndicSectionHeader(title = "Status Presensi")
-        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-            SettingRow(
-                label = "Status",
-                value = presenceLabel(presence),
-                onClick = {
-                    pendingPresence = presence
-                    showPresenceDialog = true
-                }
-            )
-        }
-
-        // ---------- Privasi ----------
-        SyndicSectionHeader(title = "Privasi")
-        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-            SettingRowSwitch(
-                label = "Laporan Dibaca",
-                checked = readReceipts,
-                onCheckedChange = {
-                    readReceipts = it
-                    saveProfile(
-                        receipts = it,
-                        message = if (it) "Laporan dibaca diaktifkan." else "Laporan dibaca dimatikan."
+                ProfileSection.PRESENCE -> Column(sectionCard) {
+                    SettingRow(
+                        label = "Status",
+                        value = presenceLabel(presence),
+                        onClick = { pendingPresence = presence; showPresenceDialog = true }
                     )
                 }
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            SettingRow(
-                label = "Siapa yang bisa lihat bio",
-                value = privacyValueLabel(bioPrivacy, exceptions["bio"]?.size ?: 0),
-                onClick = { openPrivacyDialog("bio", bioPrivacy, exceptions["bio"] ?: emptySet()) }
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            SettingRow(
-                label = "Siapa yang bisa lihat online/offline",
-                value = privacyValueLabel(presencePrivacy, exceptions["presence"]?.size ?: 0),
-                onClick = { openPrivacyDialog("presence", presencePrivacy, exceptions["presence"] ?: emptySet()) }
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            SettingRow(
-                label = "Siapa yang bisa lihat terakhir dilihat",
-                value = privacyValueLabel(lastSeenPrivacy, exceptions["last_seen"]?.size ?: 0),
-                onClick = { openPrivacyDialog("last_seen", lastSeenPrivacy, exceptions["last_seen"] ?: emptySet()) }
-            )
-        }
-
-        // ---------- Akun ----------
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            if (BuildConfig.DEBUG) {
-                Spacer(modifier = Modifier.height(20.dp))
-                SyndicDivider()
-                Spacer(modifier = Modifier.height(14.dp))
-                SyndicTextField(
-                    value = serverUrl,
-                    onValueChange = { serverUrl = it },
-                    label = "Backend URL",
-                    monospace = true
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                SyndicOutlinedButton(
-                    text = "Simpan URL",
-                    onClick = {
-                        api.baseUrl = serverUrl
-                        statusMsg = "URL disimpan: ${api.baseUrl}"
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                ProfileSection.PRIVACY -> Column(sectionCard, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SettingRowSwitch(
+                        label = "Laporan dibaca",
+                        checked = readReceipts,
+                        onCheckedChange = {
+                            readReceipts = it
+                            saveProfile(receipts = it, message = if (it) "Laporan dibaca diaktifkan." else "Laporan dibaca dimatikan.")
+                        }
+                    )
+                    SettingRow("Siapa yang bisa lihat bio", privacyValueLabel(bioPrivacy, exceptions["bio"]?.size ?: 0)) {
+                        openPrivacyDialog("bio", bioPrivacy, exceptions["bio"] ?: emptySet())
+                    }
+                    SettingRow("Siapa yang bisa lihat online/offline", privacyValueLabel(presencePrivacy, exceptions["presence"]?.size ?: 0)) {
+                        openPrivacyDialog("presence", presencePrivacy, exceptions["presence"] ?: emptySet())
+                    }
+                    SettingRow("Siapa yang bisa lihat terakhir dilihat", privacyValueLabel(lastSeenPrivacy, exceptions["last_seen"]?.size ?: 0)) {
+                        openPrivacyDialog("last_seen", lastSeenPrivacy, exceptions["last_seen"] ?: emptySet())
+                    }
+                }
+                ProfileSection.ACCOUNT -> Column(sectionCard, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (BuildConfig.DEBUG) {
+                        SyndicTextField(value = serverUrl, onValueChange = { serverUrl = it }, label = "Backend URL", monospace = true)
+                        SyndicOutlinedButton(
+                            text = "Simpan URL",
+                            onClick = { api.baseUrl = serverUrl; statusMsg = "URL disimpan: ${api.baseUrl}" },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    SyndicOutlinedButton(
+                        text = "Keluar dari akun",
+                        onClick = onLogout,
+                        borderColor = Color(0xFFDC626F),
+                        leadingIcon = Icons.AutoMirrored.Filled.Logout,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
-
-            Spacer(modifier = Modifier.height(24.dp))
-            SyndicOutlinedButton(
-                text = "Keluar Sesi (Logout)",
-                onClick = onLogout,
-                borderColor = Color(0xFFDC2626),
-                leadingIcon = Icons.AutoMirrored.Filled.Logout,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(modifier = Modifier.height(28.dp))
+            if (savingProfile) Text("Menyimpan perubahan…", color = SyndicColors.MutedIce, fontSize = 11.sp, modifier = Modifier.padding(start = 20.dp, top = 10.dp))
         }
+        Spacer(modifier = Modifier.height(28.dp))
+    }
+}
+
+@Composable
+private fun ProfileMenuItem(section: ProfileSection, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(SyndicShapes.Card)
+            .background(SyndicColors.GlassStrong)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 17.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(section.title, color = SyndicColors.Ice, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(section.subtitle, color = SyndicColors.MutedIce, fontSize = 11.sp)
+        }
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = SyndicColors.MutedIce)
     }
 }
 
@@ -772,13 +848,13 @@ private fun PhotoAdjustDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .syndicSurface(SyndicShapes.Sheet, SyndicColors.PureWhite, 10.dp)
+                .syndicSurface(SyndicShapes.Sheet, SyndicColors.GlassStrong, 10.dp, SyndicColors.GlassBorder)
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = "SESUAIKAN FOTO PROFIL",
-                color = SyndicColors.PureBlack,
+                color = SyndicColors.Ice,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp,
                 letterSpacing = 1.4.sp
@@ -789,7 +865,7 @@ private fun PhotoAdjustDialog(
                 modifier = Modifier
                     .size(frameDp)
                     .clip(CircleShape)
-                    .background(SyndicColors.SurfaceElevated)
+                    .background(SyndicColors.Glass)
                     .border(1.dp, SyndicColors.Border, CircleShape)
                     .pointerInput(source) {
                         detectTransformGestures { _, pan, gestureZoom, _ ->
@@ -918,7 +994,7 @@ private fun ConfirmDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .syndicSurface(SyndicShapes.Sheet, SyndicColors.PureWhite, 10.dp)
+                .syndicSurface(SyndicShapes.Sheet, SyndicColors.GlassStrong, 10.dp, SyndicColors.GlassBorder)
                 .padding(20.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -931,7 +1007,7 @@ private fun ConfirmDialog(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = title,
-                    color = SyndicColors.PureBlack,
+                    color = SyndicColors.Ice,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
                     letterSpacing = 1.2.sp
@@ -962,12 +1038,31 @@ private fun ConfirmDialog(
 
 /** Decode berkas gambar dengan downsampling agar hemat memori (dipakai di background). */
 private fun decodeFileDownsampled(path: String, maxDim: Int): Bitmap? = runCatching {
+    val file = File(path)
+    if (!file.exists()) return@runCatching null
+    val rawBytes = file.readBytes()
+    val decryptedBytes = SyndicCrypt.decryptBytes(rawBytes)
+    val bytesToDecode = if (decryptedBytes.isNotEmpty()) decryptedBytes else rawBytes
+
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    BitmapFactory.decodeByteArray(bytesToDecode, 0, bytesToDecode.size, bounds)
+    val validBounds = bounds.outWidth > 0 && bounds.outHeight > 0
+    val targetBytes = if (validBounds) bytesToDecode else rawBytes
+
+    if (!validBounds) {
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    }
+
     var sample = 1
     while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDim) sample *= 2
-    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    if (targetBytes === bytesToDecode && validBounds) {
+        BitmapFactory.decodeByteArray(bytesToDecode, 0, bytesToDecode.size, opts)
+    } else {
+        BitmapFactory.decodeFile(path, opts)
+    }
 }.getOrNull()
 
 /** Decode Uri dari galeri dengan downsampling (dipakai di background). */
@@ -1020,7 +1115,7 @@ private fun SettingRow(label: String, value: String, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(SyndicShapes.Field)
-            .background(SyndicColors.PureWhite)
+            .background(SyndicColors.GlassStrong)
             .border(1.dp, SyndicColors.Border, SyndicShapes.Field)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 15.dp),
@@ -1028,7 +1123,7 @@ private fun SettingRow(label: String, value: String, onClick: () -> Unit) {
     ) {
         Text(
             text = label,
-            color = SyndicColors.PureBlack,
+            color = SyndicColors.Ice,
             fontSize = 13.5.sp,
             modifier = Modifier.weight(1f)
         )
@@ -1055,14 +1150,14 @@ private fun SettingRowSwitch(label: String, checked: Boolean, onCheckedChange: (
         modifier = Modifier
             .fillMaxWidth()
             .clip(SyndicShapes.Field)
-            .background(SyndicColors.PureWhite)
+            .background(SyndicColors.GlassStrong)
             .border(1.dp, SyndicColors.Border, SyndicShapes.Field)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
-            color = SyndicColors.PureBlack,
+            color = SyndicColors.Ice,
             fontSize = 13.5.sp,
             modifier = Modifier.weight(1f)
         )
@@ -1092,12 +1187,12 @@ private fun SyndicSheetDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .syndicSurface(SyndicShapes.Sheet, SyndicColors.PureWhite, 10.dp)
+                .syndicSurface(SyndicShapes.Sheet, SyndicColors.GlassStrong, 10.dp, SyndicColors.GlassBorder)
                 .padding(18.dp)
         ) {
             Text(
                 text = title.uppercase(),
-                color = SyndicColors.PureBlack,
+                color = SyndicColors.Ice,
                 fontWeight = FontWeight.Bold,
                 fontSize = 12.sp,
                 letterSpacing = 1.4.sp
@@ -1126,7 +1221,7 @@ private fun PhotoMenuRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(SyndicShapes.Field)
-            .background(SyndicColors.SurfaceElevated)
+            .background(SyndicColors.Glass)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1162,7 +1257,7 @@ private fun RadioOptionRow(label: String, selected: Boolean, onClick: () -> Unit
             modifier = Modifier
                 .size(20.dp)
                 .clip(CircleShape)
-                .border(1.5.dp, if (selected) SyndicColors.PureBlack else SyndicColors.Border, CircleShape),
+                .border(1.5.dp, if (selected) SyndicColors.Accent else SyndicColors.GlassBorder, CircleShape),
             contentAlignment = Alignment.Center
         ) {
             if (selected) {
@@ -1170,14 +1265,14 @@ private fun RadioOptionRow(label: String, selected: Boolean, onClick: () -> Unit
                     modifier = Modifier
                         .size(10.dp)
                         .clip(CircleShape)
-                        .background(SyndicColors.PureBlack)
+                        .background(SyndicColors.Accent)
                 )
             }
         }
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = label,
-            color = SyndicColors.PureBlack,
+            color = SyndicColors.Ice,
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
         )

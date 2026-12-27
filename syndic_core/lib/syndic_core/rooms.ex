@@ -33,7 +33,7 @@ defmodule SyndicCore.Rooms do
   end
 
   def resolve("direct", direct_id, %{id: user_id}) do
-    if Directs.participant?(direct_id, user_id) do
+    if Directs.allowed_participant?(direct_id, user_id) do
       {:ok, %{type: "direct", id: direct_id, owner_id: nil}}
     else
       case Repo.get(SyndicCore.Directs.DirectChat, direct_id) do

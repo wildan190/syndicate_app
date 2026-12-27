@@ -10,8 +10,13 @@ defmodule SyndicCoreWeb.MediaController do
   """
   def presign_upload(conn, params) do
     case Media.presign_voice_upload(conn.assigns.current_user, params) do
-      {:ok, slot} -> json(conn, slot)
-      {:error, reason} -> conn |> put_status(:bad_gateway) |> json(%{error: "presign_failed", detail: inspect(reason)})
+      {:ok, slot} ->
+        json(conn, slot)
+
+      {:error, reason} ->
+        conn
+        |> put_status(:bad_gateway)
+        |> json(%{error: "presign_failed", detail: inspect(reason)})
     end
   end
 
@@ -28,7 +33,9 @@ defmodule SyndicCoreWeb.MediaController do
         conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
 
       {:error, reason} ->
-        conn |> put_status(:bad_gateway) |> json(%{error: "presign_failed", detail: inspect(reason)})
+        conn
+        |> put_status(:bad_gateway)
+        |> json(%{error: "presign_failed", detail: inspect(reason)})
     end
   end
 
@@ -88,7 +95,9 @@ defmodule SyndicCoreWeb.MediaController do
         conn |> put_status(:not_found) |> json(%{error: "media_not_found"})
 
       {:error, reason} ->
-        conn |> put_status(:bad_gateway) |> json(%{error: "object_storage_read_failed", detail: inspect(reason)})
+        conn
+        |> put_status(:bad_gateway)
+        |> json(%{error: "object_storage_read_failed", detail: inspect(reason)})
     end
   end
 end

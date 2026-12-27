@@ -32,6 +32,11 @@ object Android12Utils {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     }
 
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S_V2)
+    fun isAndroid17OrHigher(): Boolean {
+        return Build.VERSION.SDK_INT >= 37
+    }
+
     /**
      * Memeriksa apakah perangkat berjalan di Android 12L (API 32 / S_V2) atau lebih tinggi.
      */
@@ -121,6 +126,7 @@ object Android12Utils {
 fun Modifier.android12Blur(radiusX: Float = 20f, radiusY: Float = 20f): Modifier = this.then(
     if (Android12Utils.isAndroid12OrHigher()) {
         Modifier.graphicsLayer {
+            compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen
             renderEffect = RenderEffect.createBlurEffect(
                 radiusX,
                 radiusY,

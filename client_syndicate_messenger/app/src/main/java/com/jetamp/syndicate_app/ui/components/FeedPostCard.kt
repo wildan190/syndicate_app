@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.text.SpanStyle
@@ -34,8 +35,8 @@ fun FeedPostCard(
             .padding(horizontal = 14.dp, vertical = 6.dp)
             .shadow(3.dp, SyndicShapes.Card)
             .clip(SyndicShapes.Card)
-            .background(SyndicColors.PureWhite)
-            .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
+            .background(SyndicColors.GlassStrong)
+            .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Card)
             .padding(18.dp)
     ) {
         Row(
@@ -53,7 +54,7 @@ fun FeedPostCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = post.authorDisplayName,
-                    color = SyndicColors.PureBlack,
+                    color = SyndicColors.Ice,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
                 )
@@ -81,7 +82,7 @@ fun FeedPostCard(
                 modifier = Modifier
                     .weight(1f)
                     .clip(SyndicShapes.Pill)
-                    .background(if (post.likedByMe) SyndicColors.PureBlack else SyndicColors.SurfaceElevated)
+                    .background(if (post.likedByMe) SyndicColors.Accent else SyndicColors.Glass)
                     .clickable(onClick = onLike)
                     .padding(vertical = 11.dp, horizontal = 14.dp),
                 contentAlignment = Alignment.Center
@@ -92,11 +93,11 @@ fun FeedPostCard(
                 ) {
                     SyndicHeartIcon(
                         filled = post.likedByMe,
-                        color = if (post.likedByMe) SyndicColors.PureWhite else SyndicColors.PureBlack
+                        color = Color.White
                     )
                     Text(
                         text = "SUKA (${post.likesCount})",
-                        color = if (post.likedByMe) SyndicColors.PureWhite else SyndicColors.PureBlack,
+                        color = Color.White,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -109,7 +110,7 @@ fun FeedPostCard(
                 modifier = Modifier
                     .weight(1f)
                     .clip(SyndicShapes.Pill)
-                    .background(SyndicColors.SurfaceElevated)
+                    .background(SyndicColors.Glass)
                     .clickable(onClick = onShare)
                     .padding(vertical = 11.dp, horizontal = 14.dp),
                 contentAlignment = Alignment.Center
@@ -118,10 +119,10 @@ fun FeedPostCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    SyndicShareRelayIcon(color = SyndicColors.PureBlack)
+                    SyndicShareRelayIcon(color = SyndicColors.Ice)
                     Text(
                         text = "BAGIKAN",
-                        color = SyndicColors.PureBlack,
+                        color = SyndicColors.Ice,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -142,8 +143,8 @@ fun RenderPostContentWithMentions(content: String) {
                 pushStyle(
                     SpanStyle(
                         fontWeight = FontWeight.Bold,
-                        color = SyndicColors.PureBlack,
-                        background = SyndicColors.SurfaceElevated
+                        color = SyndicColors.Accent,
+                        background = SyndicColors.Glass
                     )
                 )
                 append("$word ")
@@ -155,7 +156,7 @@ fun RenderPostContentWithMentions(content: String) {
     }
     Text(
         text = annotatedString,
-        color = SyndicColors.PureBlack,
+        color = SyndicColors.Ice,
         fontSize = 14.sp,
         lineHeight = 21.sp
     )

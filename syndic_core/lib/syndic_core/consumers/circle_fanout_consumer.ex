@@ -33,8 +33,11 @@ defmodule SyndicCore.Consumers.CircleFanoutConsumer do
   @impl SyndicCore.Events.Consumer
   def handle_event(%Envelope{event_type: event_type, payload: payload}) do
     room_type = Map.get(payload, "room_type") || Map.get(payload, :room_type) || "circle"
-    room_id = Map.get(payload, "room_id") || Map.get(payload, :room_id) ||
-      Map.get(payload, "circle_id") || Map.get(payload, :circle_id)
+
+    room_id =
+      Map.get(payload, "room_id") || Map.get(payload, :room_id) ||
+        Map.get(payload, "circle_id") || Map.get(payload, :circle_id)
+
     room = %{type: room_type, id: room_id}
 
     cond do
@@ -47,7 +50,12 @@ defmodule SyndicCore.Consumers.CircleFanoutConsumer do
         :ok
 
       event_type == Types.message_deleted() and not is_nil(room_id) ->
-        SyndicCoreWeb.Endpoint.broadcast!(SyndicCore.Rooms.topic(room), "message_deleted", payload)
+        SyndicCoreWeb.Endpoint.broadcast!(
+          SyndicCore.Rooms.topic(room),
+          "message_deleted",
+          payload
+        )
+
         :ok
 
       event_type == Types.presence_changed() ->

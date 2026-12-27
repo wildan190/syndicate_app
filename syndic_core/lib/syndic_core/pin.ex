@@ -8,6 +8,7 @@ defmodule SyndicCore.Pin do
   alias SyndicCore.Repo
   alias SyndicCore.Accounts
   alias SyndicCore.Accounts.User
+  alias SyndicCore.Directs.DirectChat
   alias SyndicCore.Events.{Outbox, Types}
   alias SyndicCore.Pin.Contact
 
@@ -48,8 +49,9 @@ defmodule SyndicCore.Pin do
       %User{} = recipient ->
         existing =
           from(c in Contact,
-            where: (c.requester_id == ^requester.id and c.recipient_id == ^recipient.id) or
-                   (c.requester_id == ^recipient.id and c.recipient_id == ^requester.id)
+            where:
+              (c.requester_id == ^requester.id and c.recipient_id == ^recipient.id) or
+                (c.requester_id == ^recipient.id and c.recipient_id == ^requester.id)
           )
           |> Repo.one()
 
@@ -166,9 +168,10 @@ defmodule SyndicCore.Pin do
 
   def find_contact(%User{id: actor_id}, id_or_peer_id) do
     from(c in Contact,
-      where: (c.id == ^id_or_peer_id or
-              (c.requester_id == ^actor_id and c.recipient_id == ^id_or_peer_id) or
-              (c.recipient_id == ^actor_id and c.requester_id == ^id_or_peer_id)),
+      where:
+        c.id == ^id_or_peer_id or
+          (c.requester_id == ^actor_id and c.recipient_id == ^id_or_peer_id) or
+          (c.recipient_id == ^actor_id and c.requester_id == ^id_or_peer_id),
       limit: 1
     )
     |> Repo.one()
@@ -180,8 +183,37 @@ defmodule SyndicCore.Pin do
         {:error, :not_found}
 
       %Contact{} = contact ->
-        Repo.delete(contact)
-        {:ok, contact}
+        peer_id =
+          if contact.requester_id == actor.id,
+            do: contact.recipient_id,
+            else: contact.requester_id
+
+        case Repo.transaction(fn ->
+               direct_ids =
+                 from(d in DirectChat,
+                   where:
+                     (d.user_a_id == ^actor.id and d.user_b_id == ^peer_id) or
+                       (d.user_a_id == ^peer_id and d.user_b_id == ^actor.id),
+                   select: d.id
+                 )
+                 |> Repo.all()
+
+               if direct_ids != [] do
+                 Repo.delete_all(
+                   from(m in SyndicCore.Relay.Message,
+                     where: m.room_type == "direct" and m.room_id in ^direct_ids
+                   )
+                 )
+
+                 Repo.delete_all(from(d in DirectChat, where: d.id in ^direct_ids))
+               end
+
+               Repo.delete!(contact)
+               contact
+             end) do
+          {:ok, deleted} -> {:ok, deleted}
+          {:error, reason} -> {:error, reason}
+        end
     end
   end
 
@@ -191,7 +223,9 @@ defmodule SyndicCore.Pin do
         {:error, :not_found}
 
       %Contact{} = contact ->
-        result = Repo.update(Contact.changeset(contact, %{status: "blocked"}))
+        result =
+          Repo.update(Contact.changeset(contact, %{status: "blocked", blocked_by_id: actor.id}))
+
         case result do
           {:ok, updated} -> {:ok, updated}
           {:error, cs} -> {:error, cs}
@@ -205,10 +239,22 @@ defmodule SyndicCore.Pin do
         {:error, :not_found}
 
       %Contact{} = contact ->
-        result = Repo.update(Contact.changeset(contact, %{status: "accepted"}))
-        case result do
-          {:ok, updated} -> {:ok, updated}
-          {:error, cs} -> {:error, cs}
+        if contact.blocked_by_id != actor.id do
+          {:error, :forbidden}
+        else
+          result =
+            Repo.update(
+              Contact.changeset(contact, %{
+                status: "accepted",
+                blocked_by_id: nil,
+                accepted_at: DateTime.utc_now()
+              })
+            )
+
+          case result do
+            {:ok, updated} -> {:ok, updated}
+            {:error, cs} -> {:error, cs}
+          end
         end
     end
   end
@@ -227,7 +273,8 @@ defmodule SyndicCore.Pin do
 
   def accepted_contact_ids(user_id) do
     from(c in Contact,
-      where: c.status == "accepted" and (c.requester_id == ^user_id or c.recipient_id == ^user_id),
+      where:
+        c.status == "accepted" and (c.requester_id == ^user_id or c.recipient_id == ^user_id),
       select: {c.requester_id, c.recipient_id}
     )
     |> Repo.all()
@@ -237,4 +284,17 @@ defmodule SyndicCore.Pin do
     end)
     |> Enum.uniq()
   end
+
+  def accepted?(user_id, peer_id) when is_binary(user_id) and is_binary(peer_id) do
+    Repo.exists?(
+      from(c in Contact,
+        where:
+          c.status == "accepted" and
+            ((c.requester_id == ^user_id and c.recipient_id == ^peer_id) or
+               (c.requester_id == ^peer_id and c.recipient_id == ^user_id))
+      )
+    )
+  end
+
+  def accepted?(_, _), do: false
 end

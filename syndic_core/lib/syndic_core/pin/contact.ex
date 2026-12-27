@@ -10,6 +10,7 @@ defmodule SyndicCore.Pin.Contact do
   schema "contacts" do
     belongs_to :requester, SyndicCore.Accounts.User
     belongs_to :recipient, SyndicCore.Accounts.User
+    belongs_to :blocked_by, SyndicCore.Accounts.User
     field :status, :string, default: "pending"
     field :accepted_at, :utc_datetime_usec
 
@@ -18,7 +19,7 @@ defmodule SyndicCore.Pin.Contact do
 
   def changeset(contact, attrs) do
     contact
-    |> cast(attrs, [:requester_id, :recipient_id, :status, :accepted_at])
+    |> cast(attrs, [:requester_id, :recipient_id, :status, :accepted_at, :blocked_by_id])
     |> validate_required([:requester_id, :recipient_id, :status])
     |> validate_inclusion(:status, @valid_statuses)
     |> unique_constraint([:requester_id, :recipient_id])

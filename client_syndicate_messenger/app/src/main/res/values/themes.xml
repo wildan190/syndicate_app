@@ -7,6 +7,13 @@
         <item name="android:windowLightNavigationBar">false</item>
     </style>
 
+    <style name="Theme.Syndic.EmojiPicker" parent="Theme.Syndicate_App">
+        <item name="android:colorBackground">#101D30</item>
+        <item name="android:colorForeground">#DCEBFA</item>
+        <item name="colorControlNormal">#9CB2C9</item>
+        <item name="colorAccent">#1688F8</item>
+    </style>
+
     <!-- Theme khusus Jetpack SplashScreen API (Kompatibel Android 12+ API 31 dan Android 11 API 30) -->
     <style name="Theme.App.Starting" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">#0D0D0D</item>

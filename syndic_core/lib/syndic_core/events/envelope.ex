@@ -5,7 +5,15 @@ defmodule SyndicCore.Events.Envelope do
 
   alias SyndicCore.Events.Types
 
-  @enforce_keys [:event_id, :event_type, :version, :aggregate_type, :aggregate_id, :payload, :occurred_at]
+  @enforce_keys [
+    :event_id,
+    :event_type,
+    :version,
+    :aggregate_type,
+    :aggregate_id,
+    :payload,
+    :occurred_at
+  ]
   defstruct [
     :event_id,
     :event_type,

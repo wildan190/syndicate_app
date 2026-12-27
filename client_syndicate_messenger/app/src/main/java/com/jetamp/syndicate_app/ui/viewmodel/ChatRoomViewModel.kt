@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.jetamp.syndicate_app.data.CircleItem
+import com.jetamp.syndicate_app.data.AttachmentPolicy
 import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.ContactUser
 import com.jetamp.syndicate_app.data.MessageItem
@@ -38,6 +39,7 @@ import com.jetamp.syndicate_app.data.sendVoiceMessage
 import com.jetamp.syndicate_app.data.uploadEncryptedBlob
 import com.jetamp.syndicate_app.data.uploadMedia
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -46,14 +48,20 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import java.io.File
 
 data class ChatRoomUiState(
     val messages: List<MessageItem> = emptyList(),
+    val initialMessagesLoaded: Boolean = false,
     val input: String = "",
     val uploading: Boolean = false,
     val statusNote: String? = null,
@@ -92,21 +100,22 @@ class ChatRoomViewModel(
     private fun getLocalDecryptedMessages(circleId: String): List<MessageItem> {
         val raw = api.localStore.getMessages(roomType, circleId)
         return raw.map { msg ->
-            if (msg.body.startsWith("[E2EE:v1]")) {
-                msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
-            } else {
-                msg
-            }
+            msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
         }
     }
 
     private val _uiState = MutableStateFlow(ChatRoomUiState(
         messages = getLocalDecryptedMessages(circleId),
-        input = initialDraft.orEmpty()
+        input = initialDraft.orEmpty(),
+        initialMessagesLoaded = isDraft
     ))
     val uiState: StateFlow<ChatRoomUiState> = _uiState.asStateFlow()
 
     private val cancelledOptIds = mutableSetOf<String>()
+    private val ensureRoomMutex = Mutex()
+    private val textSendMutex = Mutex()
+    private val attachmentSendInFlight = AtomicBoolean(false)
+    private val messageLoadGeneration = AtomicLong(0L)
     private var wsManager: com.jetamp.syndicate_app.data.SyndicWebSocketManager? = null
     private var peerTypingJob: kotlinx.coroutines.Job? = null
     private var selfTypingJob: kotlinx.coroutines.Job? = null
@@ -138,6 +147,12 @@ class ChatRoomViewModel(
 
     init {
         resolvePeerUser()
+        viewModelScope.launch {
+            api.localStore.changes.collect { change ->
+                val activeId = circleId
+                if (change.roomId == null || change.roomId == activeId) refreshMessagesLocal()
+            }
+        }
         // Draft room belum punya circle di server: tunda polling & WebSocket sampai
         // circle benar-benar terbentuk (saat pesan pertama dikirim).
         if (!isDraft) {
@@ -180,15 +195,26 @@ class ChatRoomViewModel(
      */
     private suspend fun ensureCircleReady(): Boolean {
         if (!isDraft) return true
-        val peerId = circle.draftPeerId()
-        if (peerId == null) {
-            isDraft = false
-            return true
-        }
-        return api.ensureDirectCircle(peerId).fold(
+        return ensureRoomMutex.withLock {
+          if (!isDraft) return@withLock true
+          val peerId = circle.draftPeerId()
+          if (peerId == null) {
+              isDraft = false
+              return@withLock true
+          }
+          api.ensureDirectCircle(peerId).fold(
             onSuccess = { real ->
+                val previousId = activeCircleId
                 activeCircleId = real.id
                 isDraft = false
+                withContext(Dispatchers.IO) {
+                    api.localStore.getMessages(roomType, previousId, limit = 500).forEach { cached ->
+                        if (cached.id.startsWith("opt_")) {
+                            api.localStore.moveMessageToRoom(cached.id, roomType, real.id)
+                        }
+                    }
+                }
+                refreshMessagesLocal()
                 if (isScreenVisible) {
                     startPolling()
                     startWebSocket()
@@ -199,7 +225,8 @@ class ChatRoomViewModel(
                 _uiState.update { it.copy(statusNote = friendlyNote(err) ?: "Gagal memulai chat.") }
                 false
             }
-        )
+          )
+        }
     }
 
     private fun setupDebouncedFlows() {
@@ -246,9 +273,12 @@ class ChatRoomViewModel(
                             messages = state.messages.map { if (it.id == messageId) updated else it }
                         )
                     }
-                    viewModelScope.launch(Dispatchers.IO) {
-                        api.localStore.updateMessageAcknowledgement(messageId, deliveredAt, readAt)
-                    }
+                }
+                // ACK events can beat the POST /messages response. Store even
+                // when the canonical bubble is not in UI/SQLite yet so the ACK
+                // is merged when the optimistic row is reconciled.
+                viewModelScope.launch(Dispatchers.IO) {
+                    api.localStore.updateMessageAcknowledgement(messageId, deliveredAt, readAt)
                 }
             },
             onMessageDeleted = { messageId ->
@@ -445,37 +475,62 @@ class ChatRoomViewModel(
                 }
             }
             _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+            _uiState.update { it.copy(initialMessagesLoaded = true) }
             return
         }
-        api.listMessages(roomType, circleId).onSuccess { list ->
+        val requestedCircleId = circleId
+        val generation = messageLoadGeneration.incrementAndGet()
+        api.listMessages(roomType, requestedCircleId).onSuccess { list ->
+            if (generation != messageLoadGeneration.get() || requestedCircleId != circleId) return@onSuccess
             if (api.isCircleDeleted(circleId)) {
-                _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+                _uiState.update { it.copy(messages = emptyList(), statusNote = null, initialMessagesLoaded = true) }
                 return@onSuccess
             }
             // Server terjangkau kembali -> catatan "time out" dibersihkan dan
             // pesan yang sebelumnya gagal dikirim dicoba ulang otomatis.
             autoRecoverFailedMessages()
             if (api.isCircleDeleted(circleId)) {
-                _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
+                _uiState.update { it.copy(messages = emptyList(), statusNote = null, initialMessagesLoaded = true) }
                 return@onSuccess
             }
             val decryptedList = list.map { msg ->
-                if (msg.body.startsWith("[E2EE:v1]")) {
-                    msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
-                } else {
-                    msg
-                }
+                msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
             }
 
+            val currentOptimistic = withContext(Dispatchers.IO) {
+                api.localStore.getMessages(roomType, requestedCircleId, limit = 500)
+                    .filter { it.id.startsWith("opt_text_") && it.deliveredAt == "sent" }
+                    .map { msg -> msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, requestedCircleId)) }
+            }
+            val canonical = decryptedList.filterNot { it.id.startsWith("opt_") }.toMutableList()
+            val reconciledIds = mutableSetOf<String>()
+            currentOptimistic.forEach { pending ->
+                val matchIndex = canonical.indexOfFirst {
+                    it.senderId == pending.senderId && it.kind == pending.kind && it.body == pending.body &&
+                        messageTimestamp(it.insertedAt) >= messageTimestamp(pending.insertedAt) - 300_000L
+                }
+                if (matchIndex >= 0) {
+                    canonical.removeAt(matchIndex)
+                    reconciledIds += pending.id
+                }
+            }
+            if (reconciledIds.isNotEmpty()) {
+                withContext(Dispatchers.IO) { reconciledIds.forEach { api.localStore.deleteMessageLocal(it) } }
+            }
+            val visibleMessages = withContext(Dispatchers.IO) {
+                api.localStore.getMessages(roomType, requestedCircleId, limit = 500)
+            }.map { msg -> msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, requestedCircleId)) }
+            if (generation != messageLoadGeneration.get() || requestedCircleId != circleId) return@onSuccess
+
             val prevLastPing = _uiState.value.messages.lastOrNull { it.kind == "ping" && it.senderId != currentUser.id }?.id
-            val newLastPing = decryptedList.lastOrNull { it.kind == "ping" && it.senderId != currentUser.id }?.id
+            val newLastPing = visibleMessages.lastOrNull { it.kind == "ping" && it.senderId != currentUser.id }?.id
             val shouldFlash = newLastPing != null && newLastPing != prevLastPing && _uiState.value.messages.isNotEmpty()
             val currentState = _uiState.value
             val resolvedPeer = resolveDirectPeerUser(
                 circle = circle,
                 currentUserId = currentUser.id,
                 contacts = currentState.acceptedContacts,
-                messages = decryptedList
+                messages = visibleMessages
             )
             // Update realtime (WS) selalu menang atas snapshot agar perubahan
             // presence/last seen/foto tidak "kembali" ke data basi setiap poll.
@@ -484,22 +539,25 @@ class ChatRoomViewModel(
                 currentState.peerUpdates
             )
 
-            if (decryptedList != currentState.messages ||
+            if (visibleMessages != currentState.messages ||
                 shouldFlash ||
                 (mergedPeer != null && mergedPeer != currentState.peerUser)
             ) {
                 _uiState.update {
                     it.copy(
-                        messages = decryptedList,
+                        messages = visibleMessages,
                         pingFlash = shouldFlash,
-                        peerUser = mergedPeer ?: it.peerUser
+                        peerUser = mergedPeer ?: it.peerUser,
+                        initialMessagesLoaded = true
                     )
                 }
+            } else {
+                _uiState.update { it.copy(initialMessagesLoaded = true) }
             }
 
             // Read/delivered receipt hanya boleh dikirim saat ruang chat benar-benar
             // terlihat pengguna; kalau tidak, pengirim melihat centang biru palsu.
-            val incoming = decryptedList.filter { it.senderId != currentUser.id }
+            val incoming = visibleMessages.filter { it.senderId != currentUser.id }
             val unread = incoming.filter { it.readAt == null }
             val readAckIds = if (currentUser.readReceiptsEnabled) unread.mapTo(mutableSetOf()) { it.id } else emptySet()
             if (isScreenVisible) {
@@ -522,8 +580,15 @@ class ChatRoomViewModel(
             if (api.isCircleDeleted(circleId)) {
                 _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
             }
+            _uiState.update { it.copy(initialMessagesLoaded = true) }
         }
     }
+
+    private fun messageTimestamp(value: String): Long = runCatching {
+        java.time.Instant.parse(value).toEpochMilli()
+    }.recoverCatching {
+        java.time.OffsetDateTime.parse(value).toInstant().toEpochMilli()
+    }.getOrDefault(Long.MIN_VALUE)
 
     fun onInputChange(newInput: String) {
         _uiState.update { it.copy(input = newInput) }
@@ -587,8 +652,7 @@ class ChatRoomViewModel(
 
         val recoveredMessage = tempMessage.copy(circleId = recoveredCircle.id)
         withContext(Dispatchers.IO) {
-            api.localStore.deleteMessageLocal(tempId)
-            api.localStore.upsertMessages(listOf(recoveredMessage))
+            api.localStore.moveMessageToRoom(tempId, roomType, recoveredCircle.id)
         }
         refreshMessagesLocal()
 
@@ -597,11 +661,11 @@ class ChatRoomViewModel(
             recoveredCircle.id,
             SyndicCrypt.encryptE2EE(text, recoveredCircle.id)
         ).fold(
-            onSuccess = {
+            onSuccess = { canonical ->
                 withContext(Dispatchers.IO) {
-                    api.localStore.deleteMessageLocal(tempId)
+                    api.localStore.replaceOptimisticMessage(tempId, canonical)
                 }
-                loadMessages()
+                refreshMessagesLocal()
                 _uiState.update { it.copy(statusNote = null) }
                 true
             },
@@ -637,26 +701,32 @@ class ChatRoomViewModel(
             // Format kutipan: [Balas ke: senderId|kind|mediaUrl|mediaKey|preview]
             // senderId dipakai untuk menampilkan label "You" saat yang dibalas
             // adalah pesan sendiri; mediaUrl/mediaKey dipakai untuk pratinjau foto.
-            val preview = when {
+            val previewBody = when {
                 reply.kind == "media" -> reply.fileName ?: reply.body
                 reply.kind == "ping" -> "PING!!!"
-                else -> reply.body
-            }.replace("\n", " ").trim().take(80)
-            "[Balas ke: ${reply.senderId}|${reply.kind}|${reply.mediaUrl.orEmpty()}|${reply.mediaKey.orEmpty()}|$preview]\n$rawText"
+                else -> {
+                    // Dekripsi isi sebelum membuat preview kutipan agar bubble
+                    // "Balas" tidak menampilkan ciphertext base64 (mis. pada
+                    // pesan yang isinya emoji atau karakter non-ASCII lain).
+                    val plainBody = SyndicCrypt.decryptE2EE(reply.body, circleId)
+                    plainBody
+                }
+            }
+            // Flatten nested reply previews before putting them in the wire
+            // header. Otherwise an older `]\n` terminates the new header and
+            // exposes its message UUID as ordinary bubble text.
+            val preview = if (previewBody.startsWith("[Balas ke:") && previewBody.contains("]\n")) {
+                previewBody.substringAfterLast("]\n")
+            } else previewBody
+            val safePreview = preview.replace(Regex("[\\r\\n\\[\\]]"), " ").trim().take(80)
+            "[Balas ke: ${reply.id}|${reply.senderId}|${reply.kind}|${reply.mediaUrl.orEmpty()}|${reply.mediaKey.orEmpty()}|$safePreview]\n$rawText"
         } else {
             rawText
         }
 
         _uiState.update { it.copy(input = "", replyingTo = null) }
         viewModelScope.launch {
-            // Untuk ruang draft, circle asli dibuat lebih dulu di sini. Bila gagal
-            // (mis. jaringan), kembalikan teks & balasan agar tidak hilang.
-            if (!ensureCircleReady()) {
-                _uiState.update { it.copy(input = rawText, replyingTo = reply) }
-                return@launch
-            }
-            val e2eePayload = SyndicCrypt.encryptE2EE(text, circleId)
-            val tempId = "opt_text_${System.currentTimeMillis()}"
+            val tempId = "opt_text_${java.util.UUID.randomUUID()}"
             val tempMessage = MessageItem(
                 id = tempId,
                 roomType = roomType,
@@ -680,12 +750,30 @@ class ChatRoomViewModel(
             }
             refreshMessagesLocal()
 
+            textSendMutex.withLock {
+            // Show SQLite state immediately; ensuring a newly-created direct room
+            // may need network access and must not delay the sender's own bubble.
+            if (!ensureCircleReady()) {
+                withContext(Dispatchers.IO) {
+                    api.localStore.updateMessageAcknowledgement(tempId, "failed", null)
+                }
+                refreshMessagesLocal()
+                _uiState.update { it.copy(input = rawText, replyingTo = reply) }
+                return@withLock
+            }
+            val roomMessage = tempMessage.copy(circleId = circleId)
+            withContext(Dispatchers.IO) {
+                api.localStore.moveMessageToRoom(tempId, roomType, circleId)
+            }
+            refreshMessagesLocal()
+            val e2eePayload = SyndicCrypt.encryptE2EE(text, circleId)
+
                 api.sendMessage(roomType, circleId, e2eePayload)
-                .onSuccess {
+                .onSuccess { canonical ->
                     withContext(Dispatchers.IO) {
-                        api.localStore.deleteMessageLocal(tempId)
+                        api.localStore.replaceOptimisticMessage(tempId, canonical)
                     }
-                    loadMessages()
+                    refreshMessagesLocal()
                 }
                 .onFailure { err ->
                     if (err.message?.contains("403") == true) {
@@ -696,7 +784,7 @@ class ChatRoomViewModel(
                                 failedCircleId = circleId,
                                 text = text,
                                 tempId = tempId,
-                                tempMessage = tempMessage
+                                tempMessage = roomMessage
                             )
                         } ?: false
                         if (!recovered) {
@@ -721,6 +809,7 @@ class ChatRoomViewModel(
                         _uiState.update { it.copy(statusNote = "time out") }
                     }
                 }
+            }
         }
     }
 
@@ -737,8 +826,8 @@ class ChatRoomViewModel(
             var anyRecovered = false
             failed.forEach { msg ->
                 val payload = SyndicCrypt.encryptE2EE(msg.body, circleId)
-                api.sendMessage(roomType, circleId, payload).onSuccess {
-                    withContext(Dispatchers.IO) { api.localStore.deleteMessageLocal(msg.id) }
+                api.sendMessage(roomType, circleId, payload).onSuccess { canonical ->
+                    withContext(Dispatchers.IO) { api.localStore.replaceOptimisticMessage(msg.id, canonical) }
                     anyRecovered = true
                 }
             }
@@ -779,11 +868,11 @@ class ChatRoomViewModel(
             val e2eePayload = SyndicCrypt.encryptE2EE(message.body, circleId)
 
             api.sendMessage(roomType, circleId, e2eePayload)
-                .onSuccess {
+                .onSuccess { canonical ->
                     withContext(Dispatchers.IO) {
-                        api.localStore.deleteMessageLocal(message.id)
+                        api.localStore.replaceOptimisticMessage(message.id, canonical)
                     }
-                    loadMessages()
+                    refreshMessagesLocal()
                 }
                 .onFailure {
                     _uiState.update { it.copy(statusNote = "time out") }
@@ -817,18 +906,28 @@ class ChatRoomViewModel(
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(inputFile.absolutePath, bounds)
             val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            if (maxDim <= 1600) return inputFile
+            if (maxDim <= 2560) return inputFile
             var sampleSize = 1
-            while (maxDim / sampleSize > 1600) {
+            while (maxDim / sampleSize > 5120) {
                 sampleSize *= 2
             }
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
+                inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
             }
-            val bitmap = BitmapFactory.decodeFile(inputFile.absolutePath, opts) ?: return inputFile
+            val decoded = BitmapFactory.decodeFile(inputFile.absolutePath, opts) ?: return inputFile
+            val scale = minOf(1f, 2560f / maxOf(decoded.width, decoded.height))
+            val bitmap = if (scale < 1f) {
+                android.graphics.Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true
+                ).also { if (it !== decoded) decoded.recycle() }
+            } else decoded
             val compressedFile = File(inputFile.parentFile, "compressed_${System.currentTimeMillis()}_${inputFile.name}")
             compressedFile.outputStream().use { out ->
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
             }
             bitmap.recycle()
             compressedFile
@@ -906,11 +1005,7 @@ class ChatRoomViewModel(
         }
 
         viewModelScope.launch {
-            if (!ensureCircleReady()) {
-                result.file.delete()
-                return@launch
-            }
-            val tempId = "opt_voice_${System.currentTimeMillis()}"
+            val tempId = "opt_voice_${java.util.UUID.randomUUID()}"
             val label = "Pesan Suara (${formatVoiceDuration(result.durationMs)})"
             val tempMessage = MessageItem(
                 id = tempId,
@@ -924,13 +1019,20 @@ class ChatRoomViewModel(
                 localPath = result.file.absolutePath,
                 insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso(),
                 durationMs = result.durationMs,
-                waveform = result.waveform
+                waveform = result.waveform,
+                localPaths = listOf(result.file.absolutePath)
             )
 
             withContext(Dispatchers.IO) {
                 api.localStore.upsertMessages(listOf(tempMessage))
             }
             refreshMessagesLocal()
+
+            if (!ensureCircleReady()) {
+                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                refreshMessagesLocal()
+                return@launch
+            }
 
             runCatching {
                 val plainBytes = withContext(Dispatchers.IO) { result.file.readBytes() }
@@ -949,12 +1051,14 @@ class ChatRoomViewModel(
                     mimeType = result.mimeType,
                     localPath = result.file.absolutePath
                 ).getOrThrow()
-            }.onSuccess {
+            }.onSuccess { canonical ->
                 withContext(Dispatchers.IO) {
-                    api.localStore.deleteMessageLocal(tempId)
+                    api.localStore.replaceOptimisticMessage(tempId, canonical)
                 }
-                loadMessages()
+                refreshMessagesLocal()
             }.onFailure { err ->
+                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                refreshMessagesLocal()
                 val note = friendlyNote(err) ?: "Gagal mengirim voice note. Coba lagi."
                 _uiState.update { it.copy(statusNote = "Gagal mengirim voice note: $note") }
             }
@@ -962,56 +1066,81 @@ class ChatRoomViewModel(
     }
 
     fun sendAttachment(uri: Uri) {
+        if (!attachmentSendInFlight.compareAndSet(false, true)) return
         viewModelScope.launch {
-            if (!ensureCircleReady()) return@launch
-            val (cachedFile, resolvedName, mimeType) = withContext(Dispatchers.IO) {
-                api.localStore.cacheFileFromUri(uri, "attachment")
-            }
-
-            val tempId = "opt_${System.currentTimeMillis()}"
-            val tempMessage = MessageItem(
-                id = tempId,
-                roomType = roomType,
-                circleId = circleId,
-                senderId = currentUser.id,
-                kind = "media",
-                body = resolvedName,
-                mediaUrl = null,
-                mediaKey = null,
-                mimeType = mimeType,
-                fileName = resolvedName,
-                sizeBytes = cachedFile.length(),
-                localPath = cachedFile.absolutePath,
-                deliveredAt = null,
-                readAt = null,
-                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
-            )
-
-            withContext(Dispatchers.IO) {
-                api.localStore.upsertMessages(listOf(tempMessage))
-            }
-            refreshMessagesLocal()
-
-            // Background upload
-            runCatching {
-                val fileToUpload = compressImageForUpload(cachedFile)
-                val uploaded = api.uploadMedia(fileToUpload, resolvedName, mimeType).getOrThrow()
-                if (tempId in cancelledOptIds) {
-                    return@runCatching
+            _uiState.update { it.copy(uploading = true) }
+            try {
+                val (cachedFile, resolvedName, suppliedMimeType) = withContext(Dispatchers.IO) {
+                    api.localStore.cacheFileFromUri(uri, "attachment")
                 }
-                api.sendMediaMessage(roomType, circleId, uploaded, cachedFile.absolutePath).getOrThrow()
-            }.onSuccess {
-                if (tempId !in cancelledOptIds) {
-                    withContext(Dispatchers.IO) {
-                        api.localStore.deleteMessageLocal(tempId)
+                val mimeType = AttachmentPolicy.normalize(resolvedName, suppliedMimeType)
+                if (mimeType == null) {
+                    cachedFile.delete()
+                    _uiState.update {
+                        it.copy(statusNote = "Format file tidak didukung. Gunakan PDF, PNG, HEIC, JPG, MP4, HEVC, MP3, M4A, OGG, WAV, atau GIF.")
                     }
-                    loadMessages()
+                    return@launch
                 }
-            }.onFailure { err ->
-                if (tempId !in cancelledOptIds) {
-                    val note = friendlyNote(err) ?: "Gagal mengunggah lampiran. Coba lagi."
-                    _uiState.update { it.copy(statusNote = note) }
+
+                val tempId = "opt_${java.util.UUID.randomUUID()}"
+                val tempMessage = MessageItem(
+                    id = tempId,
+                    roomType = roomType,
+                    circleId = circleId,
+                    senderId = currentUser.id,
+                    kind = "media",
+                    body = resolvedName,
+                    mediaUrl = null,
+                    mediaKey = null,
+                    mimeType = mimeType,
+                    fileName = resolvedName,
+                    sizeBytes = cachedFile.length(),
+                    localPath = cachedFile.absolutePath,
+                    deliveredAt = null,
+                    readAt = null,
+                    insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso(),
+                    localPaths = listOf(cachedFile.absolutePath)
+                )
+
+                withContext(Dispatchers.IO) {
+                    api.localStore.upsertMessages(listOf(tempMessage))
                 }
+                refreshMessagesLocal()
+
+                if (!ensureCircleReady()) {
+                    withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                    refreshMessagesLocal()
+                    return@launch
+                }
+
+                runCatching {
+                    val fileToUpload = if (mimeType == "image/jpeg" && !resolvedName.startsWith("cam_")) {
+                        compressImageForUpload(cachedFile)
+                    } else {
+                        cachedFile
+                    }
+                    val uploaded = api.uploadMedia(fileToUpload, resolvedName, mimeType).getOrThrow()
+                    if (tempId in cancelledOptIds) return@runCatching
+                    api.sendMediaMessage(roomType, circleId, uploaded, cachedFile.absolutePath).getOrThrow()
+                }.onSuccess {
+                    if (tempId !in cancelledOptIds) {
+                        withContext(Dispatchers.IO) { api.localStore.deleteMessageLocal(tempId) }
+                        loadMessages()
+                    }
+                }.onFailure { err ->
+                    if (tempId !in cancelledOptIds) {
+                        withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                        refreshMessagesLocal()
+                        val note = friendlyNote(err) ?: "Gagal mengunggah lampiran. Coba lagi."
+                        _uiState.update { it.copy(statusNote = note) }
+                    }
+                }
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                _uiState.update { it.copy(statusNote = friendlyNote(err) ?: "Gagal mengunggah lampiran. Coba lagi.") }
+            } finally {
+                attachmentSendInFlight.set(false)
+                _uiState.update { it.copy(uploading = false) }
             }
         }
     }
@@ -1020,21 +1149,34 @@ class ChatRoomViewModel(
         if (uris.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(uploading = true) }
-            if (!ensureCircleReady()) {
-                _uiState.update { it.copy(uploading = false) }
-                return@launch
-            }
             val uploadedMediaList = mutableListOf<com.jetamp.syndicate_app.data.UploadedMedia>()
             val localPaths = mutableListOf<String>()
-            val tempId = "opt_multi_${System.currentTimeMillis()}"
+            val tempId = "opt_multi_${java.util.UUID.randomUUID()}"
             var primaryLocalPath: String? = null
 
-            withContext(Dispatchers.IO) {
-                uris.forEachIndexed { idx, uri ->
-                    val (cachedFile, _, _) = api.localStore.cacheFileFromUri(uri, "photo_$idx.jpg")
-                    localPaths.add(cachedFile.absolutePath)
-                    if (idx == 0) primaryLocalPath = cachedFile.absolutePath
+            val cacheFailure = runCatching {
+                withContext(Dispatchers.IO) {
+                    uris.forEachIndexed { idx, uri ->
+                        val (cachedFile, resolvedName, suppliedMime) = api.localStore.cacheFileFromUri(uri, "photo_$idx.jpg")
+                        val supportedMime = AttachmentPolicy.normalize(resolvedName, suppliedMime)
+                        if (supportedMime?.startsWith("image/") != true || supportedMime == "image/gif") {
+                            cachedFile.delete()
+                            error("Pilih foto PNG, HEIC, HEIF, JPG, atau JPEG. GIF dikirim satu per satu agar animasinya tetap utuh.")
+                        }
+                        localPaths.add(cachedFile.absolutePath)
+                        if (idx == 0) primaryLocalPath = cachedFile.absolutePath
+                    }
                 }
+            }.exceptionOrNull()
+            if (cacheFailure != null || localPaths.isEmpty()) {
+                withContext(Dispatchers.IO) { localPaths.forEach { File(it).delete() } }
+                _uiState.update {
+                    it.copy(
+                        uploading = false,
+                        statusNote = cacheFailure?.message ?: "Tidak dapat membaca foto yang dipilih. Coba pilih ulang."
+                    )
+                }
+                return@launch
             }
 
             val tempMessage = MessageItem(
@@ -1052,7 +1194,8 @@ class ChatRoomViewModel(
                 localPath = primaryLocalPath,
                 deliveredAt = null,
                 readAt = null,
-                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso(),
+                localPaths = localPaths
             )
 
             withContext(Dispatchers.IO) {
@@ -1060,15 +1203,22 @@ class ChatRoomViewModel(
             }
             refreshMessagesLocal()
 
+            if (!ensureCircleReady()) {
+                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                refreshMessagesLocal()
+                _uiState.update { it.copy(uploading = false) }
+                return@launch
+            }
+
             withContext(Dispatchers.IO) {
-                uris.forEachIndexed { idx, _ ->
-                    val path = localPaths.getOrNull(idx)
-                    if (path != null) {
-                        val compressedFile = compressImageForUpload(File(path))
-                        api.uploadMedia(compressedFile, compressedFile.name, "image/jpeg").onSuccess { uploaded ->
-                            uploadedMediaList.add(uploaded)
-                        }
-                    }
+                localPaths.forEach { path ->
+                    runCatching {
+                        val cachedFile = File(path)
+                        val supportedMime = AttachmentPolicy.normalize(cachedFile.name, null)
+                            ?: error("Format foto tidak didukung.")
+                        val fileToUpload = if (supportedMime == "image/jpeg") compressImageForUpload(cachedFile) else cachedFile
+                        api.uploadMedia(fileToUpload, cachedFile.name, supportedMime).getOrThrow()
+                    }.onSuccess(uploadedMediaList::add)
                 }
             }
 
@@ -1081,17 +1231,27 @@ class ChatRoomViewModel(
                     mediaKey = combinedKeys,
                     mediaUrl = combinedUrls,
                     fileName = combinedNames,
-                    mimeType = "image/jpeg",
+                    mimeType = uploadedMediaList.map { it.mimeType }.distinct().singleOrNull() ?: "image/jpeg",
                     sizeBytes = uploadedMediaList.sumOf { it.sizeBytes }
                 )
-                withContext(Dispatchers.IO) {
-                    api.localStore.deleteMessageLocal(tempId)
-                }
                 api.sendMediaMessage(roomType, circleId, uploaded, primaryLocalPath.orEmpty())
-                    .onSuccess { loadMessages() }
-                    .onFailure { err -> _uiState.update { it.copy(statusNote = friendlyNote(err)) } }
+                    .onSuccess {
+                        withContext(Dispatchers.IO) { api.localStore.deleteMessageLocal(tempId) }
+                        refreshMessagesLocal()
+                    }
+                    .onFailure { err ->
+                        withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                        refreshMessagesLocal()
+                        _uiState.update { it.copy(statusNote = friendlyNote(err)) }
+                    }
             }
-            _uiState.update { it.copy(uploading = false) }
+            if (uploadedMediaList.isEmpty()) {
+                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                refreshMessagesLocal()
+                _uiState.update { it.copy(uploading = false, statusNote = "Foto gagal diunggah. Periksa koneksi lalu coba lagi.") }
+            } else {
+                _uiState.update { it.copy(uploading = false) }
+            }
         }
     }
 
@@ -1101,8 +1261,25 @@ class ChatRoomViewModel(
      */
     fun sendAnnotatedImage(file: File, mimeType: String = "image/jpeg") {
         viewModelScope.launch {
-            if (!ensureCircleReady()) return@launch
-            val tempId = "opt_anno_${System.currentTimeMillis()}"
+            if (!file.isFile || file.length() <= 0L) {
+                _uiState.update { it.copy(statusNote = "Gambar coretan tidak tersedia. Buka gambar lalu coba kirim lagi.") }
+                return@launch
+            }
+            val resolvedMime = AttachmentPolicy.normalize(file.name, mimeType)
+            if (resolvedMime != "image/jpeg") {
+                _uiState.update { it.copy(statusNote = "Gambar hasil coretan harus berformat JPEG.") }
+                return@launch
+            }
+            val isValidImage = withContext(Dispatchers.IO) {
+                val imageBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(file.absolutePath, imageBounds)
+                imageBounds.outWidth > 0 && imageBounds.outHeight > 0
+            }
+            if (!isValidImage) {
+                _uiState.update { it.copy(statusNote = "File gambar coretan tidak valid.") }
+                return@launch
+            }
+            val tempId = "opt_anno_${java.util.UUID.randomUUID()}"
             val fileName = file.name
             val tempMessage = MessageItem(
                 id = tempId,
@@ -1113,13 +1290,14 @@ class ChatRoomViewModel(
                 body = fileName,
                 mediaUrl = null,
                 mediaKey = null,
-                mimeType = mimeType,
+                mimeType = resolvedMime,
                 fileName = fileName,
                 sizeBytes = file.length(),
                 localPath = file.absolutePath,
                 deliveredAt = null,
                 readAt = null,
-                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso()
+                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso(),
+                localPaths = listOf(file.absolutePath)
             )
 
             withContext(Dispatchers.IO) {
@@ -1127,8 +1305,15 @@ class ChatRoomViewModel(
             }
             refreshMessagesLocal()
 
+            if (!ensureCircleReady()) {
+                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                refreshMessagesLocal()
+                return@launch
+            }
+
             runCatching {
-                val uploaded = api.uploadMedia(file, fileName, mimeType).getOrThrow()
+                val uploaded = api.uploadMedia(file, fileName, resolvedMime).getOrThrow()
+                    .copy(fileName = fileName, mimeType = resolvedMime)
                 api.sendMediaMessage(roomType, circleId, uploaded, file.absolutePath).getOrThrow()
             }.onSuccess {
                 withContext(Dispatchers.IO) {
@@ -1136,6 +1321,8 @@ class ChatRoomViewModel(
                 }
                 loadMessages()
             }.onFailure { err ->
+                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
+                refreshMessagesLocal()
                 val note = friendlyNote(err) ?: "Gagal mengunggah foto. Coba lagi."
                 _uiState.update { it.copy(statusNote = note) }
             }

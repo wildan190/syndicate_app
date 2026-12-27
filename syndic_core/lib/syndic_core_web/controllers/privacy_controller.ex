@@ -7,7 +7,8 @@ defmodule SyndicCoreWeb.PrivacyController do
   Mengganti daftar pengecualian untuk satu field privacy.
   Body: `{ "field": "bio", "excluded_user_ids": ["<uuid>", ...] }`
   """
-  def update_exceptions(conn, %{"field" => field, "excluded_user_ids" => ids}) when is_list(ids) do
+  def update_exceptions(conn, %{"field" => field, "excluded_user_ids" => ids})
+      when is_list(ids) do
     case Privacy.replace_exceptions(conn.assigns.current_user, field, ids) do
       {:ok, saved} ->
         json(conn, %{field: field, excluded_user_ids: saved})

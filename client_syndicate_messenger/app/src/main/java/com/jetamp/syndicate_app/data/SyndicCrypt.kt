@@ -66,7 +66,7 @@ object SyndicCrypt {
     }
 
     fun encryptE2EE(plainText: String, circleId: String): String {
-        if (plainText.isEmpty() || plainText.startsWith(E2EE_PREFIX)) return plainText
+        if (plainText.isEmpty() || isE2EEEncrypted(plainText)) return plainText
         return runCatching {
             val seed = (circleId + "_syndic_e2ee_2026").toByteArray(Charsets.UTF_8)
             val sharedKey = deriveE2EESharedKeyNative(seed) ?: seed
@@ -76,15 +76,39 @@ object SyndicCrypt {
         }.getOrDefault(plainText)
     }
 
+    fun isE2EEEncrypted(text: String): Boolean {
+        if (text.startsWith(E2EE_PREFIX)) return true
+        if (!text.startsWith("[Balas ke:")) return false
+        val headerEnd = text.indexOf("]\n")
+        return headerEnd >= 0 && text.startsWith(E2EE_PREFIX, headerEnd + 2)
+    }
+
     fun decryptE2EE(cipherText: String, circleId: String): String {
-        if (!cipherText.startsWith(E2EE_PREFIX)) return cipherText
+        val payloadStart = when {
+            cipherText.startsWith(E2EE_PREFIX) -> 0
+            cipherText.startsWith("[Balas ke:") -> {
+                val headerEnd = cipherText.indexOf("]\n")
+                if (headerEnd >= 0 && cipherText.startsWith(E2EE_PREFIX, headerEnd + 2)) headerEnd + 2 else -1
+            }
+            else -> -1
+        }
+        if (payloadStart < 0) return cipherText
         return runCatching {
             val seed = (circleId + "_syndic_e2ee_2026").toByteArray(Charsets.UTF_8)
             val sharedKey = deriveE2EESharedKeyNative(seed) ?: seed
-            val rawB64 = cipherText.substring(E2EE_PREFIX.length)
+            val rawB64 = cipherText.substring(payloadStart + E2EE_PREFIX.length)
             val encBytes = Base64.decode(rawB64, Base64.NO_WRAP)
             val decBytes = decryptE2EENative(encBytes, sharedKey) ?: encBytes
-            String(decBytes, Charsets.UTF_8)
+            // Charset.forName("UTF-8") dengan CodingErrorAction.REPLACE agar karakter
+            // emoji multi-byte (surrogate pairs) tetap terbaca alih-alih melempar
+            // MalformedInputException yang menyebabkan getOrDefault kembali ke ciphertext base64.
+            java.nio.charset.Charset.forName("UTF-8")
+                .newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                .decode(java.nio.ByteBuffer.wrap(decBytes))
+                .toString()
+                .let { plaintext -> if (payloadStart == 0) plaintext else cipherText.substring(0, payloadStart) + plaintext }
         }.getOrDefault(cipherText)
     }
 

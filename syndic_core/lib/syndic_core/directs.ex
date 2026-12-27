@@ -8,6 +8,7 @@ defmodule SyndicCore.Directs do
   alias SyndicCore.Repo
   alias SyndicCore.Accounts.User
   alias SyndicCore.Directs.DirectChat
+  alias SyndicCore.Pin
 
   @doc """
   Cari chat direct untuk pasangan `user` & `target_user_id`; buat bila belum ada.
@@ -20,6 +21,9 @@ defmodule SyndicCore.Directs do
 
       is_nil(Repo.get(User, target_user_id)) ->
         {:error, :not_found}
+
+      not Pin.accepted?(user_id, target_user_id) ->
+        {:error, :contact_required}
 
       true ->
         existing = find_by_pair(user_id, target_user_id)
@@ -41,7 +45,9 @@ defmodule SyndicCore.Directs do
             |> DirectChat.changeset(%{user_a_id: low_id, user_b_id: high_id})
             |> Repo.insert()
             |> case do
-              {:ok, chat} -> {:ok, preload_users(chat)}
+              {:ok, chat} ->
+                {:ok, preload_users(chat)}
+
               {:error, %Ecto.Changeset{} = cs} ->
                 # Kemungkinan race dua perangkat memastikan chat yang sama:
                 # coba ambil kembali chat yang sudah ada.
@@ -49,7 +55,9 @@ defmodule SyndicCore.Directs do
                   %DirectChat{} = chat -> {:ok, preload_users(chat)}
                   nil -> {:error, cs}
                 end
-              {:error, reason} -> {:error, reason}
+
+              {:error, reason} ->
+                {:error, reason}
             end
         end
     end
@@ -74,6 +82,19 @@ defmodule SyndicCore.Directs do
             (d.user_a_id == ^user_id or d.user_b_id == ^user_id)
     )
   end
+
+  def allowed_participant?(direct_chat_id, user_id) when is_binary(direct_chat_id) do
+    case Repo.get(DirectChat, direct_chat_id) do
+      %DirectChat{} = chat when chat.user_a_id == user_id or chat.user_b_id == user_id ->
+        peer_id = if chat.user_a_id == user_id, do: chat.user_b_id, else: chat.user_a_id
+        Pin.accepted?(user_id, peer_id)
+
+      _ ->
+        false
+    end
+  end
+
+  def allowed_participant?(_, _), do: false
 
   @doc "Menghapus chat direct beserta seluruh pesannya (oleh salah satu peserta)."
   def delete_direct(%User{} = actor, direct_chat_id) do

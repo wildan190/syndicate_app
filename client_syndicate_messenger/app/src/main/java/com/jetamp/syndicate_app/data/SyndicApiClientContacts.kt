@@ -37,7 +37,7 @@ internal suspend fun SyndicApiClient.listContacts(): Result<List<ContactItem>> =
     runCatching {
         val respJson = getJson("/api/contacts")
         val arr = respJson.getJSONArray("contacts")
-        List(arr.length()) { i ->
+        val contacts = List(arr.length()) { i ->
             val c = arr.getJSONObject(i)
             val req = c.getJSONObject("requester")
             val rec = c.getJSONObject("recipient")
@@ -45,6 +45,7 @@ internal suspend fun SyndicApiClient.listContacts(): Result<List<ContactItem>> =
                 id = c.getString("id"),
                 status = c.getString("status"),
                 acceptedAt = c.optString("accepted_at").takeIf { it.isNotEmpty() && it != "null" },
+                blockedById = c.optString("blocked_by_id").takeIf { it.isNotEmpty() && it != "null" },
                 requester = ContactUser(
                     id = req.getString("id"),
                     pin = req.getString("pin"),
@@ -63,6 +64,8 @@ internal suspend fun SyndicApiClient.listContacts(): Result<List<ContactItem>> =
                 )
             )
         }
+        localStore.cacheContacts(contacts)
+        contacts
     }
 }
 

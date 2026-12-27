@@ -1,10 +1,10 @@
 package com.jetamp.syndicate_app.ui.components
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Done
@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetamp.syndicate_app.data.MessageItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
+import com.jetamp.syndicate_app.data.SyndicCrypt
 import com.jetamp.syndicate_app.data.downloadAvatarToLocal
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
@@ -47,23 +48,17 @@ fun UserAvatar(
 
     LaunchedEffect(avatarUrl) {
         if (!avatarUrl.isNullOrBlank() && bitmap == null) {
-            val localFile = File(avatarUrl)
-            if (localFile.exists()) {
-                val bmp = runCatching { BitmapFactory.decodeFile(localFile.absolutePath)?.asImageBitmap() }.getOrNull()
-                if (bmp != null) {
-                    avatarBitmapCache[avatarUrl] = bmp
-                    bitmap = bmp
-                    return@LaunchedEffect
-                }
+            avatarBitmapCache[avatarUrl]?.let {
+                bitmap = it
+                return@LaunchedEffect
             }
 
             api.downloadAvatarToLocal(avatarUrl).onSuccess { file ->
-                val bmp = runCatching {
-                    BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
-                }.getOrNull()
+                val bmp = SyndicCrypt.decodeBitmapFromEncryptedFile(file)
                 if (bmp != null) {
-                    avatarBitmapCache[avatarUrl] = bmp
-                    bitmap = bmp
+                    val imgBmp = bmp.asImageBitmap()
+                    avatarBitmapCache[avatarUrl] = imgBmp
+                    bitmap = imgBmp
                 }
             }
         }
@@ -74,6 +69,7 @@ fun UserAvatar(
     Box(
         modifier = Modifier
             .size(size)
+            .clip(CircleShape)
             .background(if (isAvailable) SyndicColors.PureBlack else SyndicColors.SurfaceElevated),
         contentAlignment = Alignment.Center
     ) {
@@ -107,7 +103,10 @@ fun UserAvatar(
 fun ReadStatusIndicator(message: MessageItem, modifier: Modifier = Modifier, onRetry: (() -> Unit)? = null) {
     val isFailed = message.deliveredAt == "failed"
     val isRead = message.readAt != null
-    val isDelivered = message.deliveredAt != null && !isFailed
+    // Local send-in-progress markers are not a delivery receipt. A second
+    // check is shown only after the recipient device ACKs the message.
+    val isDelivered = message.deliveredAt != null &&
+        message.deliveredAt != "pending" && message.deliveredAt != "sent" && !isFailed
 
     when {
         isFailed -> {
@@ -122,7 +121,7 @@ fun ReadStatusIndicator(message: MessageItem, modifier: Modifier = Modifier, onR
             Icon(
                 imageVector = Icons.Default.DoneAll,
                 contentDescription = "Read",
-                tint = Color(0xFF0284C7),
+                tint = Color(0xFF32B8FF),
                 modifier = modifier.size(15.dp)
             )
         }

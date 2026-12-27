@@ -26,7 +26,8 @@ defmodule SyndicCore.Privacy do
 
   @doc "Apakah `viewer` boleh melihat `field` milik `target`."
   def visible?(%User{} = target, %User{} = viewer, field) when field in @fields do
-    target.id == viewer.id or do_visible?(privacy_value(target, field), target.id, viewer.id, field)
+    target.id == viewer.id or
+      do_visible?(privacy_value(target, field), target.id, viewer.id, field)
   end
 
   def visible?(_, _, _), do: true
@@ -85,7 +86,10 @@ defmodule SyndicCore.Privacy do
         ),
       bio_status: if(visible?(target, viewer, "bio"), do: target.bio_status, else: nil),
       last_seen_at:
-        if(visible?(target, viewer, "last_seen"), do: target.last_seen_at || target.updated_at, else: nil)
+        if(visible?(target, viewer, "last_seen"),
+          do: target.last_seen_at || target.updated_at,
+          else: nil
+        )
     }
   end
 
@@ -109,11 +113,20 @@ defmodule SyndicCore.Privacy do
   """
   def presence_audience(%User{} = target) do
     case target.presence_privacy do
-      "everyone" -> all_user_ids() -- [target.id]
-      "nobody" -> []
-      "contacts" -> Pin.accepted_contact_ids(target.id)
-      "contacts_except" -> Pin.accepted_contact_ids(target.id) -- excluded_ids(target.id, "presence")
-      _ -> Pin.accepted_contact_ids(target.id)
+      "everyone" ->
+        all_user_ids() -- [target.id]
+
+      "nobody" ->
+        []
+
+      "contacts" ->
+        Pin.accepted_contact_ids(target.id)
+
+      "contacts_except" ->
+        Pin.accepted_contact_ids(target.id) -- excluded_ids(target.id, "presence")
+
+      _ ->
+        Pin.accepted_contact_ids(target.id)
     end
   end
 
@@ -136,11 +149,12 @@ defmodule SyndicCore.Privacy do
     co_members =
       Repo.all(
         from m in CircleMember,
-          join: mine in subquery(
-            from cm in CircleMember,
-              where: cm.user_id == ^user_id,
-              select: %{circle_id: cm.circle_id}
-          ),
+          join:
+            mine in subquery(
+              from cm in CircleMember,
+                where: cm.user_id == ^user_id,
+                select: %{circle_id: cm.circle_id}
+            ),
           on: mine.circle_id == m.circle_id,
           where: m.user_id != ^user_id,
           select: m.user_id
@@ -170,7 +184,9 @@ defmodule SyndicCore.Privacy do
     now = DateTime.utc_now()
 
     Repo.transaction(fn ->
-      Repo.delete_all(from e in PrivacyException, where: e.user_id == ^user_id and e.field == ^field)
+      Repo.delete_all(
+        from e in PrivacyException, where: e.user_id == ^user_id and e.field == ^field
+      )
 
       Enum.each(ids, fn excluded_id ->
         Repo.insert!(%PrivacyException{

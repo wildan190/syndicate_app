@@ -100,21 +100,21 @@ fun AuthScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(SyndicShapes.Pill)
-                    .background(SyndicColors.SurfaceElevated)
+                    .background(SyndicColors.Glass)
                     .padding(4.dp)
             ) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .clip(SyndicShapes.Pill)
-                        .background(if (!isRegister) SyndicColors.PureBlack else Color.Transparent)
+                        .background(if (!isRegister) SyndicColors.Accent else Color.Transparent)
                         .clickable { isRegister = false; statusMessage = null }
                         .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "SIGN IN",
-                        color = if (!isRegister) SyndicColors.Obsidian else SyndicColors.Silver,
+                        color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         letterSpacing = 1.6.sp
@@ -124,14 +124,14 @@ fun AuthScreen(
                     modifier = Modifier
                         .weight(1f)
                         .clip(SyndicShapes.Pill)
-                        .background(if (isRegister) SyndicColors.PureBlack else Color.Transparent)
+                        .background(if (isRegister) SyndicColors.Accent else Color.Transparent)
                         .clickable { isRegister = true; statusMessage = null }
                         .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "REGISTER",
-                        color = if (isRegister) SyndicColors.Obsidian else SyndicColors.Silver,
+                        color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         letterSpacing = 1.6.sp
@@ -176,12 +176,12 @@ fun AuthScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(SyndicShapes.Field)
-                        .background(SyndicColors.SurfaceElevated)
+                        .background(SyndicColors.Glass)
                         .padding(12.dp)
                 ) {
                     Text(
                         text = statusMessage!!,
-                        color = SyndicColors.PureBlack,
+                        color = SyndicColors.Ice,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp
                     )

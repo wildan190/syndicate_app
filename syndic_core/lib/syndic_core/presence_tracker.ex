@@ -151,7 +151,9 @@ defmodule SyndicCore.PresenceTracker do
   # realtime (CircleFanoutConsumer) menyebarkannya ke audiens yang berhak.
   defp emit_transition(user_id, :online) do
     case Repo.get(User, user_id) do
-      nil -> :ok
+      nil ->
+        :ok
+
       user ->
         publish_presence_event(user, normalize_online(user.presence))
     end
@@ -159,7 +161,9 @@ defmodule SyndicCore.PresenceTracker do
 
   defp emit_transition(user_id, :offline) do
     case Repo.get(User, user_id) do
-      nil -> :ok
+      nil ->
+        :ok
+
       user ->
         Repo.update!(Changeset.change(user, last_seen_at: DateTime.utc_now()))
         publish_presence_event(user, "offline")

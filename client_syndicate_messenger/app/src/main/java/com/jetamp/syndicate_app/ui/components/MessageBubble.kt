@@ -1,8 +1,12 @@
 package com.jetamp.syndicate_app.ui.components
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.util.LruCache
+import android.graphics.drawable.AnimatedImageDrawable
+import android.widget.ImageView
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -10,18 +14,23 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -34,19 +43,26 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PriorityHigh
 import androidx.compose.material.icons.filled.Reply
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush as GradientBrush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -55,18 +71,29 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import com.jetamp.syndicate_app.data.MessageItem
+import com.jetamp.syndicate_app.data.AttachmentPolicy
 import com.jetamp.syndicate_app.data.SyndicApiClient
+import com.jetamp.syndicate_app.data.SyndicCrypt
 import com.jetamp.syndicate_app.data.SyndicVoicePlayer
 import com.jetamp.syndicate_app.data.downloadMediaToLocal
 import com.jetamp.syndicate_app.data.downloadVoiceToLocal
@@ -75,6 +102,8 @@ import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicOutlinedButton
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
+import com.jetamp.syndicate_app.ui.components.PdfAttachmentPreviewDialog
+import com.jetamp.syndicate_app.ui.components.SandboxedWebPreviewDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,18 +117,28 @@ private val thumbnailBitmapCache = object : LruCache<String, androidx.compose.ui
 }
 
 private fun decodeThumbnail(path: String, targetDimension: Int): androidx.compose.ui.graphics.ImageBitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
+    val fileBytes = runCatching { File(path).readBytes() }.getOrNull() ?: return null
+    // Downloaded media is stored encrypted in the local cache. Decode the raw
+    // bytes first for legacy/plain local files, then try the local media key.
+    val candidates = listOf(fileBytes, runCatching { SyndicCrypt.decryptBytes(fileBytes) }.getOrNull())
+        .filterNotNull()
+    val decoded = candidates.firstNotNullOfOrNull { bytes ->
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) bytes to bounds else null
+    } ?: return null
+    val (bytes, bounds) = decoded
     val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
-    if (maxDimension <= 0) return null
 
     var sampleSize = 1
     while (maxDimension / (sampleSize * 2) >= targetDimension) {
         sampleSize *= 2
     }
 
-    return BitmapFactory.decodeFile(
-        path,
+    return BitmapFactory.decodeByteArray(
+        bytes,
+        0,
+        bytes.size,
         BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
@@ -107,8 +146,40 @@ private fun decodeThumbnail(path: String, targetDimension: Int): androidx.compos
     )?.asImageBitmap()
 }
 
+private class MessageBubbleTailShape(private val isMine: Boolean) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val radius = with(density) { 20.dp.toPx() }.coerceAtMost(size.width / 4f)
+        val tailHeight = with(density) { 9.dp.toPx() }.coerceAtMost(size.height / 4f)
+        val tailWidth = with(density) { 14.dp.toPx() }.coerceAtMost(size.width / 5f)
+        val bodyBottom = size.height - tailHeight
+        val path = Path().apply {
+            moveTo(radius, 0f)
+            lineTo(size.width - radius, 0f)
+            quadraticTo(size.width, 0f, size.width, radius)
+            lineTo(size.width, bodyBottom - radius)
+            quadraticTo(size.width, bodyBottom, size.width - radius, bodyBottom)
+            if (isMine) {
+                lineTo(size.width - tailWidth, bodyBottom)
+                quadraticTo(size.width - tailWidth * 0.35f, bodyBottom + tailHeight * 0.25f, size.width - tailWidth * 0.28f, size.height)
+                quadraticTo(size.width - tailWidth * 0.1f, size.height - tailHeight * 0.1f, size.width - tailWidth * 0.9f, bodyBottom - 1f)
+            } else {
+                lineTo(tailWidth, bodyBottom)
+                quadraticTo(tailWidth * 0.35f, bodyBottom + tailHeight * 0.25f, tailWidth * 0.28f, size.height)
+                quadraticTo(tailWidth * 0.1f, size.height - tailHeight * 0.1f, tailWidth * 0.9f, bodyBottom - 1f)
+            }
+            lineTo(radius, bodyBottom)
+            quadraticTo(0f, bodyBottom, 0f, bodyBottom - radius)
+            lineTo(0f, radius)
+            quadraticTo(0f, 0f, radius, 0f)
+            close()
+        }
+        return Outline.Generic(path)
+    }
+}
+
 /** Data kutipan balasan yang diparse dari header "[Balas ke: ...]". */
 private data class QuotedRef(
+    val messageId: String,
     val senderId: String,
     val kind: String,
     val mediaUrl: String?,
@@ -122,10 +193,24 @@ private data class QuotedRef(
  */
 private fun parseQuotedRef(body: String): QuotedRef? {
     if (!body.startsWith("[Balas ke:")) return null
-    val header = body.substringAfter("[Balas ke:").substringBefore("]\n")
-    val parts = header.split("|", limit = 5)
-    return if (parts.size >= 5) {
+    // A reply preview may itself have contained an older reply header. The
+    // outer header is the final `]\n` before the actual message body.
+    val headerEnd = body.lastIndexOf("]\n")
+    if (headerEnd < 0) return null
+    val header = body.substring("[Balas ke:".length, headerEnd)
+    val parts = header.split("|", limit = 6)
+    return if (parts.size >= 6) {
         QuotedRef(
+            messageId = parts[0].trim(),
+            senderId = parts[1].trim(),
+            kind = parts[2].trim().ifEmpty { "text" },
+            mediaUrl = parts[3].trim().takeIf { it.isNotEmpty() },
+            mediaKey = parts[4].trim().takeIf { it.isNotEmpty() },
+            preview = parts[5].trim()
+        )
+    } else if (parts.size >= 5) {
+        QuotedRef(
+            messageId = "",
             senderId = parts[0].trim(),
             kind = parts[1].trim().ifEmpty { "text" },
             mediaUrl = parts[2].trim().takeIf { it.isNotEmpty() },
@@ -133,7 +218,7 @@ private fun parseQuotedRef(body: String): QuotedRef? {
             preview = parts[4].trim()
         )
     } else {
-        QuotedRef(senderId = "", kind = "text", mediaUrl = null, mediaKey = null, preview = header.trim().trim('"'))
+        QuotedRef(messageId = "", senderId = "", kind = "text", mediaUrl = null, mediaKey = null, preview = header.trim().trim('"'))
     }
 }
 
@@ -148,7 +233,13 @@ fun FullScreenImageViewer(
     var savedMsg by remember { mutableStateOf<String?>(null) }
     val bitmap = remember(file.absolutePath) {
         runCatching {
-            BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+            val bytes = file.readBytes()
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: runCatching {
+                    val clear = SyndicCrypt.decryptBytes(bytes)
+                    BitmapFactory.decodeByteArray(clear, 0, clear.size)
+                }.getOrNull()
+            raw?.asImageBitmap()
         }.getOrNull()
     }
     val androidBitmap = remember(bitmap) { bitmap?.asAndroidBitmap() }
@@ -485,12 +576,14 @@ fun ModernMessageBubble(
     reaction: String? = null,
     onResendImage: ((File) -> Unit)? = null,
     isReplyFocused: Boolean = false,
+    onQuotedClick: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isPing = message.kind == "ping"
     val isMedia = message.kind == "media"
     val isVoice = message.kind == "voice"
     val timeFormatted = remember(message.insertedAt) { formatTimestamp(message.insertedAt) }
+    var previewUrl by remember(message.id) { mutableStateOf<String?>(null) }
 
     var offsetX by remember { mutableFloatStateOf(0f) }
     val animatedOffsetX by animateFloatAsState(
@@ -519,18 +612,25 @@ fun ModernMessageBubble(
     )
 
     val quoted = remember(message.body) { parseQuotedRef(message.body) }
-    val actualBody = if (message.body.startsWith("[Balas ke:")) {
-        message.body.substringAfter("]\n")
+    val actualBody = if (message.body.startsWith("[Balas ke:") && message.body.contains("]\n")) {
+        message.body.substringAfterLast("]\n")
     } else {
         message.body
     }
+    val containsUrl = remember(actualBody) { Regex("https?://\\S+", RegexOption.IGNORE_CASE).containsMatchIn(actualBody) }
 
-    val bubbleShape = SyndicShapes.Bubble
+    // Warna dan geometri bubble mengikuti arah pesan; efek interaksi tidak
+    // mengubah permukaan percakapan.
+    val bubbleShape: androidx.compose.ui.graphics.Shape = if (isMedia) {
+        RoundedCornerShape(18.dp)
+    } else {
+        MessageBubbleTailShape(isMine)
+    }
 
     val bubbleBrush = when {
-        isPing -> GradientBrush.verticalGradient(colors = listOf(Color(0xFF18181B), Color(0xFF09090B)))
-        isMine -> GradientBrush.verticalGradient(colors = listOf(Color(0xFF27272A), Color(0xFF18181B)))
-        else -> GradientBrush.verticalGradient(colors = listOf(Color(0xFFF8FAFC), Color(0xFFE2E8F0)))
+        isPing -> GradientBrush.verticalGradient(colors = listOf(Color(0xFF3A3567), Color(0xFF202B4A)))
+        isMine -> GradientBrush.verticalGradient(colors = listOf(Color(0xFF0A405A), Color(0xFF08364E)))
+        else -> GradientBrush.verticalGradient(colors = listOf(Color(0xFF292B2D), Color(0xFF222426)))
     }
 
     Row(
@@ -558,7 +658,7 @@ fun ModernMessageBubble(
                         tryAwaitRelease()
                         pressed = false
                     },
-                    onTap = { onReply() },
+                    onTap = { if (!containsUrl) onReply() },
                     onLongPress = { onLongPress() }
                 )
             }
@@ -570,16 +670,17 @@ fun ModernMessageBubble(
             modifier = Modifier
                 .widthIn(max = 285.dp)
                 .graphicsLayer(scaleX = bubbleScale, scaleY = bubbleScale)
-                .shadow(if (isActionActive || isReplyFocused) 16.dp else 0.dp, bubbleShape)
-                .clip(bubbleShape)
-                .background(bubbleBrush, shape = bubbleShape)
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .then(if (isMedia) Modifier else Modifier.shadow(if (isActionActive || isReplyFocused) 16.dp else 0.dp, bubbleShape))
+                .then(if (isMedia) Modifier else Modifier.clip(bubbleShape))
+                .then(if (isMedia) Modifier else Modifier.background(bubbleBrush, shape = bubbleShape))
+                .padding(horizontal = if (isMedia) 0.dp else 14.dp, vertical = if (isMedia) 0.dp else 10.dp)
         ) {
             if (quoted != null) {
                 QuotedPreview(
                     api = api,
                     quoted = quoted,
                     isMine = isMine,
+                    onClick = { if (quoted.messageId.isNotBlank()) onQuotedClick(quoted.messageId) },
                     label = when {
                         quoted.senderId.isNotEmpty() && quoted.senderId == currentUserId -> "You"
                         !peerName.isNullOrBlank() -> peerName
@@ -616,6 +717,8 @@ fun ModernMessageBubble(
                     MediaMessageContent(
                         api = api,
                         message = message,
+                        isMine = isMine,
+                        bubbleShape = bubbleShape,
                         onError = onError,
                         onCached = onMediaCached,
                         onResend = onResendImage
@@ -632,33 +735,30 @@ fun ModernMessageBubble(
                     )
                 }
 
-                else -> {
+                else -> if (containsUrl) {
+                    UrlMessageText(text = actualBody, onOpenUrl = { previewUrl = it })
+                } else {
                     Text(
                         text = actualBody,
-                        color = if (isMine) SyndicColors.PureWhite else SyndicColors.PureBlack,
-                        fontSize = 14.sp,
-                        lineHeight = 19.sp
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        lineHeight = 21.sp
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
-
             Row(
-                modifier = Modifier.align(Alignment.End),
+                modifier = Modifier.align(Alignment.End).padding(top = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = timeFormatted,
-                    color = if (isPing || isMine) SyndicColors.Ash else SyndicColors.InkSubtle,
+                    color = Color(0xFFB7C8DA),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp
                 )
-
-                if (isMine) {
-                    ReadStatusIndicator(message = message, onRetry = { onRetry?.invoke(message) })
-                }
+                if (isMine) ReadStatusIndicator(message = message, onRetry = { onRetry?.invoke(message) })
             }
 
             // Badge reaksi singkat (sesi lokal) di sisi bawah bubble.
@@ -676,6 +776,41 @@ fun ModernMessageBubble(
             }
         }
     }
+    previewUrl?.let { url ->
+        SandboxedWebPreviewDialog(url = url, onDismiss = { previewUrl = null })
+    }
+}
+
+@Composable
+private fun UrlMessageText(text: String, onOpenUrl: (String) -> Unit) {
+    val linkedText = remember(text) {
+        buildAnnotatedString {
+            append(text)
+            Regex("https?://[^\\s<>]+", RegexOption.IGNORE_CASE).findAll(text).forEach { match ->
+                val safeUrl = match.value.trimEnd('.', ',', '!', '?', ')', ']', '}')
+                if (safeUrl.isNotBlank()) {
+                    addStyle(
+                        SpanStyle(color = Color(0xFF20A8F8), textDecoration = TextDecoration.Underline),
+                        match.range.first,
+                        match.range.first + safeUrl.length
+                    )
+                    addStringAnnotation(
+                        tag = "url",
+                        annotation = safeUrl,
+                        start = match.range.first,
+                        end = match.range.first + safeUrl.length
+                    )
+                }
+            }
+        }
+    }
+    ClickableText(
+        text = linkedText,
+        style = TextStyle(color = Color.White, fontSize = 16.sp, lineHeight = 21.sp),
+        onClick = { position ->
+            linkedText.getStringAnnotations("url", position, position).firstOrNull()?.item?.let(onOpenUrl)
+        }
+    )
 }
 
 @Composable
@@ -683,45 +818,37 @@ private fun QuotedPreview(
     api: SyndicApiClient,
     quoted: QuotedRef,
     isMine: Boolean,
+    onClick: () -> Unit,
     label: String
 ) {
-    val bg = if (isMine) Color(0xFF27272A) else Color(0xFFE4E4E7)
-    val accent = if (isMine) SyndicColors.PureWhite else SyndicColors.PureBlack
-    val titleColor = if (isMine) SyndicColors.PureWhite else SyndicColors.PureBlack
-    val bodyColor = if (isMine) Color(0xFFD4D4D8) else SyndicColors.InkMuted
-
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(bg)
-            .padding(6.dp)
+            .heightIn(min = 62.dp)
+            .clip(RoundedCornerShape(15.dp))
+            .background(Color(0xFF17191B))
+            .clickable(enabled = quoted.messageId.isNotBlank(), onClick = onClick)
+            .padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (label.isNotEmpty()) {
-            Text(
-                text = label,
-                color = titleColor,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 9.5.sp,
-                maxLines = 1
-            )
-            Spacer(modifier = Modifier.height(3.dp))
-        }
-        Row(
-            modifier = Modifier.height(IntrinsicSize.Min),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .fillMaxHeight()
-                    .background(accent)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            if (quoted.kind == "media" && quoted.mediaUrl != null) {
-                QuotedMediaThumb(api = api, quoted = quoted, modifier = Modifier.size(34.dp))
-                Spacer(modifier = Modifier.width(6.dp))
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(48.dp)
+                .clip(SyndicShapes.Pill)
+                .background(Color(0xFFFF8B70))
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+            if (label.isNotEmpty()) {
+                Text(
+                    text = label,
+                    color = Color(0xFFFF8B70),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    maxLines = 1
+                )
+                Spacer(modifier = Modifier.height(3.dp))
             }
             Text(
                 text = when {
@@ -730,10 +857,14 @@ private fun QuotedPreview(
                     quoted.kind == "ping" -> "PING!!!"
                     else -> quoted.preview
                 },
-                color = bodyColor,
-                fontSize = 11.sp,
+                color = Color(0xFFE4E4E4),
+                fontSize = 13.sp,
                 maxLines = 2
             )
+        }
+        if (quoted.kind == "media" && quoted.mediaUrl != null) {
+            Spacer(modifier = Modifier.width(10.dp))
+            QuotedMediaThumb(api = api, quoted = quoted, modifier = Modifier.size(width = 66.dp, height = 54.dp))
         }
     }
 }
@@ -807,8 +938,6 @@ private fun QuotedMediaThumb(
     }
 }
 
-private val REACT_EMOJIS = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
-
 /** Menu reaksi dan aksi independen yang disusun melengkung di sisi bubble. */
 @Composable
 fun MessageActionBar(
@@ -821,26 +950,35 @@ fun MessageActionBar(
     onDeleteForEveryone: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    var showEmojiPicker by remember { mutableStateOf(false) }
+    if (showEmojiPicker) {
+        Dialog(onDismissRequest = { showEmojiPicker = false }) {
+            Column(Modifier.fillMaxWidth().clip(SyndicShapes.Sheet).background(SyndicColors.GlassStrong).padding(14.dp)) {
+                Text("Pilih reaksi", color = SyndicColors.Ice, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(10.dp))
+                SyndicEmojiPicker(
+                    modifier = Modifier.fillMaxWidth().height(340.dp).clip(SyndicShapes.Field),
+                    onEmojiPicked = { emoji -> showEmojiPicker = false; onReact(emoji) }
+                )
+                TextButton(onClick = { showEmojiPicker = false }, modifier = Modifier.align(Alignment.End)) {
+                    Text("Tutup", color = SyndicColors.Ice)
+                }
+            }
+        }
+    }
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = if (isMine) Alignment.Start else Alignment.End
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val emojis = if (isMine) REACT_EMOJIS else REACT_EMOJIS.reversed()
-            emojis.forEach { emoji ->
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .shadow(5.dp, CircleShape)
-                        .clip(CircleShape)
-                        .background(SyndicColors.PureWhite)
-                        .clickable { onReact(emoji) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(text = emoji, fontSize = 18.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier.clip(SyndicShapes.Pill).background(Color(0xEE173759))
+                    .clickable { showEmojiPicker = true }.padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Outlined.EmojiEmotions, null, tint = Color.White, modifier = Modifier.size(17.dp))
+                    Text("Emoji", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -880,12 +1018,12 @@ private fun MessageActionButton(
     isMine: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val tint = if (danger) Color(0xFFDC2626) else SyndicColors.PureBlack
+    val tint = if (danger) Color(0xFFFF8B8B) else Color.White
     Row(
         modifier = modifier
             .shadow(5.dp, SyndicShapes.Pill)
             .clip(SyndicShapes.Pill)
-            .background(SyndicColors.PureWhite)
+            .background(Color(0xEE173759))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -953,7 +1091,7 @@ private fun GalleryMediaThumbnail(
 
         if (bitmap == null) {
             val decoded = withContext(Dispatchers.IO) {
-                runCatching { decodeThumbnail(file.absolutePath, 240) }.getOrNull()
+                runCatching { decodeThumbnail(file.absolutePath, 640) }.getOrNull()
             }
             if (decoded != null) {
                 thumbnailBitmapCache.put(file.absolutePath, decoded)
@@ -972,7 +1110,6 @@ private fun GalleryMediaThumbnail(
 
     Box(
         modifier = modifier
-            .height(110.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(SyndicColors.SurfaceElevated)
             .clickable(enabled = localFile != null) { showFullViewer = true },
@@ -1028,6 +1165,8 @@ private fun GalleryMediaThumbnail(
 private fun MediaMessageContent(
     api: SyndicApiClient,
     message: MessageItem,
+    isMine: Boolean,
+    bubbleShape: androidx.compose.ui.graphics.Shape,
     onError: (String) -> Unit,
     onCached: () -> Unit,
     onResend: ((File) -> Unit)? = null
@@ -1036,8 +1175,13 @@ private fun MediaMessageContent(
     val scope = rememberCoroutineScope()
     val mime = message.mimeType.orEmpty()
     val fileName = message.fileName.orEmpty().lowercase()
-    val body = message.body.lowercase()
-    val isImage = mime.startsWith("image/") || message.kind == "media" || message.mediaUrl != null || fileName.endsWith(".jpg") || fileName.endsWith(".png") || fileName.endsWith(".jpeg")
+    val isAudio = mime.startsWith("audio/")
+    val isPdf = mime == "application/pdf" || fileName.endsWith(".pdf")
+    val isGif = mime == "image/gif" || fileName.endsWith(".gif")
+    val isImage = mime.startsWith("image/") || fileName.endsWith(".jpg") || fileName.endsWith(".jpeg") ||
+        fileName.endsWith(".png") || fileName.endsWith(".gif") || fileName.endsWith(".heic") || fileName.endsWith(".heif")
+    val isAllowedAttachment = AttachmentPolicy.allows(message.fileName.orEmpty(), mime) ||
+        (message.mediaUrl?.contains(',') == true && mime.startsWith("image/"))
     val isUploading = message.id.startsWith("opt_")
     val mediaUrls = remember(message.mediaUrl) {
         message.mediaUrl?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
@@ -1051,6 +1195,7 @@ private fun MediaMessageContent(
     }
     var downloading by remember { mutableStateOf(false) }
     var showFullViewer by remember { mutableStateOf(false) }
+    var showPdfViewer by remember { mutableStateOf(false) }
 
     LaunchedEffect(message.id) {
         if (isImage && mediaUrls.size <= 1 && localFile == null && message.mediaUrl != null && !isUploading) {
@@ -1076,7 +1221,7 @@ private fun MediaMessageContent(
             } else {
                 withContext(Dispatchers.IO) {
                     val bmp = runCatching {
-                        decodeThumbnail(path, 240)
+                        decodeThumbnail(path, 640)
                     }.getOrNull()
 
                     if (bmp != null) {
@@ -1097,31 +1242,78 @@ private fun MediaMessageContent(
             onResend = onResend
         )
     }
+    if (showPdfViewer && localFile != null) {
+        PdfAttachmentPreviewDialog(file = localFile!!, onDismiss = { showPdfViewer = false })
+    }
 
-    if (mediaUrls.size > 1) {
-        Column(
+    if (isImage && mediaUrls.size > 1) {
+        Box(
             modifier = Modifier
-                .width(240.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .widthIn(max = 300.dp)
+                .fillMaxWidth()
+                .aspectRatio(0.84f)
+                .clip(bubbleShape)
         ) {
-            mediaUrls.indices.chunked(2).forEach { rowIndices ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    rowIndices.forEach { index ->
-                        GalleryMediaThumbnail(
-                            api = api,
-                            message = message,
-                            mediaUrl = mediaUrls[index],
-                            mediaKey = mediaKeys.getOrNull(index),
-                            index = index,
-                            onResend = onResend,
-                            modifier = Modifier.weight(1f)
+            // Kartu foto bertingkat seperti album: kartu depan tajam, kartu
+            // belakang hanya terlihat sebagai sisi kanan dan bawah yang bergeser.
+            val stackDepth = (mediaUrls.size - 1).coerceAtMost(4)
+            val pagerState = rememberPagerState(pageCount = { mediaUrls.size })
+            repeat(stackDepth) { layer ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .offset(x = ((layer + 1) * 10).dp, y = ((layer + 1) * 7).dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            when (layer % 3) {
+                                0 -> Color(0xFF243B55)
+                                1 -> Color(0xFF31506D)
+                                else -> Color(0xFF182B42)
+                            }
                         )
-                    }
-                    if (rowIndices.size == 1) Spacer(modifier = Modifier.weight(1f))
+                )
+            }
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(end = (stackDepth * 10).dp, bottom = (stackDepth * 7).dp),
+                contentPadding = PaddingValues(0.dp),
+                pageSpacing = 0.dp
+            ) { pageIndex ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF17263B))
+                ) {
+                    GalleryMediaThumbnail(
+                        api = api,
+                        message = message,
+                        mediaUrl = mediaUrls[pageIndex],
+                        mediaKey = mediaKeys.getOrNull(pageIndex),
+                        index = pageIndex,
+                        onResend = onResend,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "${pagerState.currentPage + 1}/${mediaUrls.size}",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
         return
@@ -1133,10 +1325,13 @@ private fun MediaMessageContent(
         animationSpec = tween(durationMillis = 180),
         label = "media_thumbnail_fade"
     )
-    Column(
+    Box(
         modifier = Modifier
+            .widthIn(max = 248.dp)
             .fillMaxWidth()
-            .clickable(enabled = !(isUploading && currentBitmap == null)) {
+            .then(if (isImage) Modifier.aspectRatio(0.84f) else Modifier.wrapContentHeight())
+            .clip(bubbleShape)
+            .clickable(enabled = isImage && !(isUploading && currentBitmap == null)) {
                 if (!isUploading) {
                     scope.launch {
                         val file = localFile ?: run {
@@ -1155,59 +1350,88 @@ private fun MediaMessageContent(
                 }
             }
     ) {
-        if (currentBitmap != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(180.dp)
-                    .clip(RoundedCornerShape(8.dp))
-            ) {
-                Image(
-                    bitmap = currentBitmap,
-                    contentDescription = message.fileName ?: "Image",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = bitmapAlpha }
-                )
-
-                if (isUploading) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.5f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(12.dp)
-                        ) {
-                            Text(
-                                text = "MENGUNGGAH...",
-                                color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.2.sp
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .width(110.dp)
-                                    .height(3.dp),
-                                color = Color.White,
-                                trackColor = Color.White.copy(alpha = 0.3f)
-                            )
+        if (!isImage && !isUploading) {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = if (isAudio) 56.dp else 82.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFF20344C))
+                    .clickable(enabled = isAllowedAttachment) {
+                        scope.launch {
+                            val file = localFile ?: api.downloadMediaToLocal(message).getOrElse {
+                                onError("Gagal mengunduh lampiran: ${it.message}")
+                                return@launch
+                            }
+                            localFile = file
+                            onCached()
+                            if (isPdf) {
+                                showPdfViewer = true
+                            } else {
+                                val safeMime = AttachmentPolicy.normalize(message.fileName.orEmpty(), mime)
+                                if (safeMime == null) {
+                                    onError("Format lampiran ini tidak didukung.")
+                                } else {
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, safeMime)
+                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    runCatching { context.startActivity(intent) }
+                                        .onFailure { onError("Tidak ada aplikasi untuk membuka lampiran ini.") }
+                                }
+                            }
                         }
                     }
+                    .padding(
+                        horizontal = if (isAudio) 12.dp else 16.dp,
+                        vertical = if (isAudio) 9.dp else 14.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(if (isAudio) 36.dp else 44.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(Color(0xFF315374)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        if (isAudio) Icons.Default.AudioFile else Icons.Default.InsertDriveFile,
+                        null,
+                        tint = Color(0xFFCDE4FF),
+                        modifier = Modifier.size(23.dp)
+                    )
                 }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(message.fileName?.takeIf { it.isNotBlank() } ?: "Lampiran", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        if (!isAllowedAttachment) "FORMAT TIDAK DIDUKUNG" else if (isPdf) "PDF · PRATINJAU" else mime.ifBlank { "FILE" }.uppercase(),
+                        color = if (isAllowedAttachment) Color(0xFFA9C4E0) else Color(0xFFFF8290),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Icon(
+                    if (isPdf) Icons.Default.InsertDriveFile else Icons.AutoMirrored.Filled.Send,
+                    null,
+                    tint = if (isAllowedAttachment) Color(0xFF9BCBFF) else Color(0xFFFF8290),
+                    modifier = Modifier.size(18.dp)
+                )
             }
+        } else if (isGif && localFile != null) {
+            AnimatedGifAttachment(file = localFile!!, modifier = Modifier.fillMaxSize())
+        } else if (currentBitmap != null) {
+            Image(
+                bitmap = currentBitmap,
+                contentDescription = message.fileName ?: "Image",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = bitmapAlpha }
+            )
         } else if (isImage && !isUploading) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(180.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .fillMaxSize()
                     .background(SyndicColors.SurfaceElevated),
                 contentAlignment = Alignment.Center
             ) {
@@ -1237,75 +1461,70 @@ private fun MediaMessageContent(
                     )
                 }
             }
-        } else if (isUploading) {
-            Row(
+        }
+
+        // Keep the cached preview visible, but place upload feedback above it.
+        // The old mutually exclusive branch was skipped whenever a local
+        // thumbnail was already decoded, making uploads look finished.
+        if (isUploading) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(SyndicColors.Graphite)
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxSize()
+                    .clip(bubbleShape)
+                    .background(Color.Black.copy(alpha = 0.56f)),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Default.InsertDriveFile,
-                    contentDescription = "Uploading",
-                    tint = SyndicColors.PureBlack,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = message.fileName ?: message.body,
-                        color = SyndicColors.PureBlack,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(12.dp)
+                ) {
                     Text(
                         text = "MENGUNGGAH...",
-                        color = SyndicColors.InkMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(SyndicColors.Graphite)
-                    .padding(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.InsertDriveFile,
-                    contentDescription = "File",
-                    tint = SyndicColors.PureBlack,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = message.fileName ?: message.body,
-                        color = SyndicColors.PureBlack,
+                        color = Color.White,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1
+                        letterSpacing = 1.2.sp
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = if (downloading) "MENGUNDUH FOTO..." else "KETUK UNTUK MEMUAT",
-                        color = SyndicColors.InkMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .width(110.dp)
+                            .height(3.dp),
+                        color = Color(0xFF65B8FF),
+                        trackColor = Color.White.copy(alpha = 0.25f)
                     )
                 }
             }
         }
     }
+}
+
+@Composable
+private fun AnimatedGifAttachment(file: File, modifier: Modifier = Modifier) {
+    var drawable by remember(file.absolutePath) { mutableStateOf<android.graphics.drawable.Drawable?>(null) }
+    LaunchedEffect(file.absolutePath) {
+        drawable = withContext(Dispatchers.IO) {
+            runCatching {
+                ImageDecoder.decodeDrawable(ImageDecoder.createSource(file))
+            }.getOrNull()
+        }
+    }
+    val animated = drawable as? AnimatedImageDrawable
+    DisposableEffect(animated) {
+        animated?.start()
+        onDispose { animated?.stop() }
+    }
+    AndroidView(
+        modifier = modifier,
+        factory = { context ->
+            ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(android.graphics.Color.rgb(34, 36, 38))
+            }
+        },
+        update = { view -> view.setImageDrawable(drawable) }
+    )
 }
 
 @Composable

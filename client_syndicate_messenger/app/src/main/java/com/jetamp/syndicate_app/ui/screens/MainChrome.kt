@@ -24,6 +24,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -57,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -96,14 +98,14 @@ internal fun SyndicTopBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(SyndicColors.PureBlack)
+            .background(Color(0xA8071321))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .height(56.dp)
-                .padding(horizontal = 20.dp),
+                .padding(horizontal = 18.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -111,7 +113,7 @@ internal fun SyndicTopBar(
                 color = SyndicColors.PureWhite,
                 fontWeight = FontWeight.Black,
                 fontSize = 20.sp,
-                letterSpacing = 4.sp,
+                letterSpacing = 3.5.sp,
                 modifier = Modifier.weight(1f)
             )
             // Indikator konek ulang: hijau = terhubung, merah = terputus.
@@ -121,22 +123,19 @@ internal fun SyndicTopBar(
                     .clip(CircleShape)
                     .background(if (isOnline) Color(0xFF22C55E) else Color(0xFFEF4444))
             )
-            Spacer(modifier = Modifier.width(16.dp))
-            Icon(
-                imageVector = Icons.Outlined.NotificationsNone,
-                contentDescription = "Notifikasi",
-                tint = SyndicColors.PureWhite,
-                modifier = Modifier.size(22.dp)
-            )
-            Spacer(modifier = Modifier.width(18.dp))
-            Icon(
-                imageVector = Icons.Outlined.Settings,
-                contentDescription = "Pengaturan",
-                tint = SyndicColors.PureWhite,
-                modifier = Modifier
-                    .size(22.dp)
-                    .clickable(onClick = onOpenSettings)
-            )
+            Spacer(modifier = Modifier.width(12.dp))
+            listOf(Icons.Outlined.NotificationsNone, Icons.Outlined.Settings).forEachIndexed { index, icon ->
+                Box(
+                    modifier = Modifier.size(38.dp).clip(CircleShape)
+                        .background(Color(0x553A5878))
+                        .border(1.dp, SyndicColors.GlassBorder, CircleShape)
+                        .clickable { if (index == 1) onOpenSettings() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(icon, if (index == 0) "Notifikasi" else "Pengaturan", tint = SyndicColors.Ice, modifier = Modifier.size(19.dp))
+                }
+                if (index == 0) Spacer(modifier = Modifier.width(8.dp))
+            }
         }
 
         // Kolom pencarian dibungkus di dalam topbar (khusus halaman Chats),
@@ -151,7 +150,7 @@ internal fun SyndicTopBar(
             )
         }
     }
-    com.jetamp.syndicate_app.ui.theme.SyndicDivider(color = Color(0xFF27272A))
+    com.jetamp.syndicate_app.ui.theme.SyndicDivider(color = Color.Transparent)
 }
 
 /** Kolom pencarian bergaya gelap yang menyatu dengan topbar. */
@@ -164,8 +163,9 @@ internal fun TopBarSearchField(
     Row(
         modifier = modifier
             .height(42.dp)
-            .clip(SyndicShapes.Pill)
-            .background(Color(0xFF18181B))
+                    .clip(SyndicShapes.Pill)
+                    .background(SyndicColors.Glass)
+                    .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Pill)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -207,57 +207,59 @@ internal fun TopBarSearchField(
     }
 }
 
-/** Bottom navigation putih dengan indikator pill lembut untuk item aktif. */
+/** Floating glass navigation with equal tabs and a compact active capsule. */
 @Composable
 internal fun SyndicBottomBar(selectedTab: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
     val tabs = listOf("Chats", "Kontak", "Momen", "Profil")
-    Column(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(SyndicColors.PureWhite)
+            .padding(horizontal = 18.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
     ) {
-        com.jetamp.syndicate_app.ui.theme.SyndicDivider()
         Row(
             modifier = Modifier
+                .widthIn(max = 520.dp)
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
+                .shadow(22.dp, SyndicShapes.Pill)
+                .clip(SyndicShapes.Pill)
+                .background(Color(0xEF0D1A2A))
+                .padding(horizontal = 3.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             tabs.forEachIndexed { index, label ->
                 val active = selectedTab == index
-                val contentColor = if (active) SyndicColors.PureBlack else SyndicColors.InkSubtle
-                Column(
+                val contentColor = if (active) Color.White else SyndicColors.MutedIce
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(SyndicShapes.Small)
+                        .heightIn(min = 50.dp)
+                        .shadow(if (active) 12.dp else 0.dp, SyndicShapes.Pill)
+                        .clip(SyndicShapes.Pill)
+                        .background(if (active) SyndicColors.Accent else Color.Transparent)
                         .clickable { onSelect(index) }
-                        .padding(vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(SyndicShapes.Pill)
-                            .background(if (active) SyndicColors.SurfaceElevated else Color.Transparent)
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = when (index) {
-                                0 -> if (active) Icons.AutoMirrored.Filled.Chat else Icons.AutoMirrored.Outlined.Chat
-                                1 -> if (active) Icons.Filled.People else Icons.Outlined.People
-                                2 -> if (active) Icons.Filled.DynamicFeed else Icons.Outlined.DynamicFeed
-                                else -> if (active) Icons.Filled.Person else Icons.Outlined.Person
-                            },
-                            contentDescription = label,
-                            tint = contentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Icon(
+                        imageVector = when (index) {
+                            0 -> if (active) Icons.AutoMirrored.Filled.Chat else Icons.AutoMirrored.Outlined.Chat
+                            1 -> if (active) Icons.Filled.People else Icons.Outlined.People
+                            2 -> if (active) Icons.Filled.DynamicFeed else Icons.Outlined.DynamicFeed
+                            else -> if (active) Icons.Filled.Person else Icons.Outlined.Person
+                        },
+                        contentDescription = label,
+                        tint = contentColor,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = label,
                         color = contentColor,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         letterSpacing = 0.4.sp
                     )
                 }

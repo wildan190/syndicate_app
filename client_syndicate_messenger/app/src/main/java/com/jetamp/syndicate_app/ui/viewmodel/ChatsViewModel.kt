@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 
 enum class ChatFilter {
     ALL, DIRECT, GROUP, UNREAD
@@ -48,33 +49,34 @@ class ChatsViewModel(
     private val deletedCircleIds = mutableSetOf<String>()
 
     private val _uiState = MutableStateFlow(ChatsUiState(
-        circles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds }
+        circles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds },
+        contacts = api.localStore.getCachedContacts().filter { it.status == "accepted" }
     ))
     val uiState: StateFlow<ChatsUiState> = _uiState.asStateFlow()
 
     init {
         loadLocalAndRefresh()
+        viewModelScope.launch {
+            api.localStore.changes.collect {
+                loadLocalAndRefresh()
+            }
+        }
     }
 
     fun loadLocalAndRefresh() {
         val localCircles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds }
+        val cachedContacts = api.localStore.getCachedContacts().filter { it.status == "accepted" }
         val lastMsgMap = mutableMapOf<String, MessageItem>()
         val unreadMap = mutableMapOf<String, Boolean>()
         val peerMap = mutableMapOf<String, ContactUser>()
 
         localCircles.forEach { circle ->
             val rawMessages = api.localStore.getMessages(circle.roomType(), circle.id)
-            val messages = rawMessages.map { msg ->
-                if (msg.body.startsWith("[E2EE:v1]")) {
-                    msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circle.id))
-                } else {
-                    msg
-                }
-            }
+            val messages = rawMessages.map { msg -> msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circle.id)) }
             resolveDirectPeerUser(
                 circle = circle,
                 currentUserId = currentUserId,
-                contacts = _uiState.value.contacts,
+                contacts = cachedContacts,
                 messages = rawMessages
             )?.let { peerMap[circle.id] = it }
             messages.lastOrNull()?.let { lastMsgMap[circle.id] = it }
@@ -83,6 +85,7 @@ class ChatsViewModel(
         _uiState.update {
             it.copy(
                 circles = localCircles,
+                contacts = cachedContacts,
                 lastMessageMap = lastMsgMap,
                 unreadMap = unreadMap,
                 peerMap = peerMap,
@@ -112,13 +115,7 @@ class ChatsViewModel(
                         contacts = acceptedContacts,
                         messages = rawMessages
                     )?.let { peerMap[circle.id] = it }
-                    val messages = rawMessages.map { msg ->
-                        if (msg.body.startsWith("[E2EE:v1]")) {
-                            msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circle.id))
-                        } else {
-                            msg
-                        }
-                    }
+                    val messages = rawMessages.map { msg -> msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circle.id)) }
                     messages.lastOrNull()?.let { lastMsgMap[circle.id] = it }
                     val hasUnread = messages.any { it.senderId != currentUserId && it.readAt == null }
                     unreadMap[circle.id] = hasUnread
@@ -165,17 +162,15 @@ class ChatsViewModel(
     fun createCircle() {
         val name = _uiState.value.newCircleName.trim()
         if (name.isBlank()) return
-
-        viewModelScope.launch {
-            api.createCircle(name)
-                .onSuccess {
-                    _uiState.update { it.copy(newCircleName = "", showCreate = false) }
-                    refresh()
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(error = err.message) }
-                }
-        }
+        val localId = "local_circle_${java.util.UUID.randomUUID()}"
+        val localCircle = CircleItem(localId, name, "group", currentUserId, 30, 1)
+        api.localStore.upsertCircles(listOf(localCircle))
+        api.localStore.enqueueOperation(
+            "circle_create",
+            org.json.JSONObject().put("name", name).put("local_id", localId),
+            "circle_create_$localId"
+        )
+        _uiState.update { it.copy(newCircleName = "", showCreate = false, circles = api.localStore.getRooms(currentUserId)) }
     }
 
     fun togglePin(circleId: String) {
@@ -210,10 +205,10 @@ class ChatsViewModel(
             )
         }
         viewModelScope.launch {
-            api.deleteCircle(circleId, pendingPeerDeletes, roomType).onFailure { err ->
-                deletedCircleIds.remove(circleId)
-                refresh()
-                _uiState.update { it.copy(error = "Gagal hapus circle: ${err.message}") }
+            if (roomType == "direct") {
+                api.deleteCircle(circleId, pendingPeerDeletes, roomType)
+            } else {
+                api.deleteCircle(circleId, pendingPeerDeletes, roomType)
             }
         }
     }

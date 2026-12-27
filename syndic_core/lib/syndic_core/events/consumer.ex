@@ -70,7 +70,10 @@ defmodule SyndicCore.Events.Consumer do
             processed_at: DateTime.utc_now()
           })
 
-        case Repo.insert(changeset, on_conflict: :nothing, conflict_target: [:consumer_name, :event_id]) do
+        case Repo.insert(changeset,
+               on_conflict: :nothing,
+               conflict_target: [:consumer_name, :event_id]
+             ) do
           {:ok, %ProcessedEvent{id: nil}} ->
             :already_processed
 

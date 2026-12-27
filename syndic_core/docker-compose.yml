@@ -34,6 +34,8 @@ services:
       PGHOST: db
       PGPORT: 5432
       PGDATABASE: ${PGDATABASE:-syndic_core_dev}
+      FCM_SERVICE_ACCOUNT_JSON: ${FCM_SERVICE_ACCOUNT_JSON:-}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID:-syndicate-messenger}
       PORT: 4000
     ports:
       - "4000:4000"

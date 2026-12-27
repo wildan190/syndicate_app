@@ -11,13 +11,17 @@ import com.jetamp.syndicate_app.util.ZRamMemoryOptimizer
  */
 class SyndicApplication : Application() {
 
+    override fun onCreate() {
+        super.onCreate()
+    }
+
+    @Suppress("MissingSuperCall")
     override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
         ZRamMemoryOptimizer.onTrimMemory(this, level)
     }
 
+    @Suppress("MissingSuperCall")
     override fun onLowMemory() {
-        super.onLowMemory()
         ZRamMemoryOptimizer.onLowMemory(this)
     }
 }

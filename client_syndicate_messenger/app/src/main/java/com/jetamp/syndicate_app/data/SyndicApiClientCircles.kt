@@ -42,8 +42,9 @@ internal suspend fun SyndicApiClient.listCircles(): Result<List<CircleItem>> =
             synchronized(circleDataLock) {
                 localStore.syncCircles(groups)
                 localStore.syncDirects(directs)
-                val activeGroups = groups.filterNot { isCircleDeleted(it.id) }
-                val activeDirects = directs.filterNot { isCircleDeleted(it.id) }
+                val pendingDeletes = localStore.pendingCircleDeleteIds()
+                val activeGroups = groups.filterNot { isCircleDeleted(it.id) || it.id in pendingDeletes }
+                val activeDirects = directs.filterNot { isCircleDeleted(it.id) || localStore.isDirectHidden(it.id) }
                 rememberDirectCircles(activeDirects)
                 activeDirects + activeGroups
             }
@@ -146,6 +147,8 @@ internal suspend fun SyndicApiClient.ensureDirectCircle(targetUserId: String): R
                 members = listOfNotNull(peer)
             )
             localStore.upsertDirectRoom(item)
+            localStore.unhideDirectLocal(item.id)
+            restoreCircleAfterDeleteFailure(item.id)
             directCircleCache[targetUserId] = item
             item
         }
@@ -168,21 +171,31 @@ internal suspend fun SyndicApiClient.deleteCircle(
     withContext(Dispatchers.IO) {
         val result = try {
             runCatching {
+                if (roomType.equals("direct", ignoreCase = true)) {
+                    // A direct chat is shared by both participants. Removing it
+                    // from this device must not DELETE the shared server entity.
+                    localStore.hideDirectLocal(circleId)
+                    forgetDirectCircle(circleId)
+                    return@runCatching Unit
+                }
+                val deleteOpId = localStore.enqueueOperation(
+                    "circle_delete",
+                    JSONObject().put("circle_id", circleId),
+                    "circle_delete_$circleId"
+                )
                 val path = "${roomPathPrefix(roomType)}/$circleId"
                 val req = Request.Builder().url("$baseUrl$path").delete().build()
                 val builder = req.newBuilder()
                 applyAuth(builder, true)
+                localStore.deleteCircleLocal(circleId)
+                forgetDirectCircle(circleId)
                 http.newCall(builder.build()).execute().use { resp ->
                     if (!resp.isSuccessful && resp.code != 404) {
                         error("HTTP ${resp.code}: ${resp.message}")
                     }
                 }
+                localStore.completeOperation(deleteOpId)
                 synchronized(circleDataLock) {
-                    if (roomType.equals("direct", ignoreCase = true)) {
-                        localStore.deleteDirectLocal(circleId)
-                    } else {
-                        localStore.deleteCircleLocal(circleId)
-                    }
                     forgetDirectCircle(circleId)
                 }
                 Unit
@@ -190,6 +203,10 @@ internal suspend fun SyndicApiClient.deleteCircle(
         } finally {
             completeDirectCircleDeletion(pendingPeerDeletes)
         }
-        if (result.isFailure) restoreCircleAfterDeleteFailure(circleId)
+        if (result.isFailure && !roomType.equals("direct", ignoreCase = true)) {
+            // Keep the tombstone and queued delete: local deletion is immediate,
+            // the outbox retries the server mutation when connectivity is back.
+            Unit
+        }
         result
     }

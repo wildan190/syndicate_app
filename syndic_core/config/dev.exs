@@ -15,7 +15,8 @@ config :syndic_core, SyndicCoreWeb.Endpoint,
   check_origin: false,
   code_reloader: true,
   debug_errors: true,
-  secret_key_base: "dev_only_secret_key_base_syndic_core_messenger_phase_1_64_bytes_minimum_length"
+  secret_key_base:
+    "dev_only_secret_key_base_syndic_core_messenger_phase_1_64_bytes_minimum_length"
 
 config :logger, :console, format: "[$level] $message\n"
 config :phoenix, :stacktrace_depth, 20

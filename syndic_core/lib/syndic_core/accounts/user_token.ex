@@ -10,6 +10,7 @@ defmodule SyndicCore.Accounts.UserToken do
     field :token, :string
     field :device_id, :string
     field :device_name, :string
+    field :fcm_token, :string
     field :last_seen_at, :utc_datetime_usec
     field :revoked_at, :utc_datetime_usec
 
@@ -18,7 +19,15 @@ defmodule SyndicCore.Accounts.UserToken do
 
   def changeset(user_token, attrs) do
     user_token
-    |> cast(attrs, [:user_id, :token, :device_id, :device_name, :last_seen_at, :revoked_at])
+    |> cast(attrs, [
+      :user_id,
+      :token,
+      :device_id,
+      :device_name,
+      :fcm_token,
+      :last_seen_at,
+      :revoked_at
+    ])
     |> validate_required([:user_id, :token, :device_id])
     |> unique_constraint(:token)
   end

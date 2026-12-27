@@ -38,8 +38,11 @@ defmodule SyndicCore.Consumers.MessageRetentionWorker do
 
   defp cleanup_blob(storage_key) when is_binary(storage_key) do
     case Media.delete_voice_blob(storage_key) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("Gagal hapus blob voice #{storage_key}: #{inspect(reason)}")
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Gagal hapus blob voice #{storage_key}: #{inspect(reason)}")
     end
   end
 end

@@ -132,6 +132,22 @@ defmodule SyndicCore.Accounts do
 
   def get_user(id), do: Repo.get(User, id)
 
+  def update_fcm_token(%UserToken{} = user_token, fcm_token) do
+    Repo.transaction(fn ->
+      Repo.update_all(
+        from(token in UserToken,
+          where: token.fcm_token == ^fcm_token and token.id != ^user_token.id
+        ),
+        set: [fcm_token: nil]
+      )
+
+      case Repo.update(UserToken.changeset(user_token, %{fcm_token: fcm_token})) do
+        {:ok, updated} -> updated
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    end)
+  end
+
   @doc """
   Menandai aktivitas pengguna dengan memperbarui `last_seen_at`. Dipanggil dari
   jalur request terautentikasi agar waktu "terakhir dilihat" mencerminkan

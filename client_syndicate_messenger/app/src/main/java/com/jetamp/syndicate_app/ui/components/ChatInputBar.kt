@@ -1,19 +1,15 @@
 package com.jetamp.syndicate_app.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -37,6 +34,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,26 +46,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.jetamp.syndicate_app.data.MessageItem
 import com.jetamp.syndicate_app.data.formatVoiceDuration
+
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
-import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 
-/**
- * Input bar component for Chat Room following BBM Luxury Monochrome guidelines.
- * Supports text input, attachments (2-column grid), and reply preview (no box borders on attach/send, icon-only send).
- */
 @Composable
 fun ModernChatInputBar(
     input: String,
@@ -86,10 +85,14 @@ fun ModernChatInputBar(
     onMicClick: () -> Unit = {},
     onCancelRecord: () -> Unit = {},
     onSendRecord: () -> Unit = {},
-    focusRequester: FocusRequester? = null
+    focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+    onFocus: () -> Unit = {}
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     var textState by remember { mutableStateOf(input) }
     var showAttachmentMenu by remember { mutableStateOf(false) }
+
     val replyPreview = when (replyingTo?.kind) {
         "media" -> replyingTo.fileName?.takeIf { it.isNotBlank() }
             ?: replyingTo.body.takeIf { it.isNotBlank() }
@@ -98,19 +101,16 @@ fun ModernChatInputBar(
         "ping" -> "PING!!!"
         else -> replyingTo?.body
             ?.let { body ->
-                if (body.startsWith("[Balas ke:")) body.substringAfter("]\n").ifBlank { body } else body
+                if (body.startsWith("[Balas ke:"))
+                    body.substringAfter("]\n").ifBlank { body }
+                else body
             }
             ?.ifBlank { "[Pesan]" }
             .orEmpty()
     }
 
-    // Sinkronkan hanya saat induk mengosongkan/mengisi input dari luar
-    // (mis. setelah kirim, atau saat draft baru dimuat). Tidak memakai `input`
-    // sebagai key agar state tidak ter-reset tiap ketikan.
     LaunchedEffect(input) {
-        if (input.isEmpty() && textState.isNotEmpty()) {
-            textState = ""
-        } else if (input.isNotEmpty() && textState.isEmpty()) {
+        if (input != textState) {
             textState = input
         }
     }
@@ -118,11 +118,16 @@ fun ModernChatInputBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(SyndicColors.PureWhite)
+            .background(Color.Transparent)
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() }
+            ) {
+                onFocus()
+            }
     ) {
-        SyndicDivider()
 
-        // Bilah rekaman voice note (menggantikan bar input saat merekam)
+        // Voice recording replaces the normal input.
         if (recording) {
             RecordingBar(
                 elapsedMs = recordElapsedMs,
@@ -133,235 +138,317 @@ fun ModernChatInputBar(
             return@Column
         }
 
-        // Reply Preview Banner
+        // Reply preview.
         if (replyingTo != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(SyndicColors.PureWhite)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    // Match the reply card's right and left edges to the text
+                    // field above the send button, instead of spanning the full
+                    // composer including the send control.
+                    .padding(start = 12.dp, end = 68.dp, bottom = 4.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFF122B48))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
                         .width(3.dp)
-                        .height(28.dp)
-                        .background(SyndicColors.PureBlack, SyndicShapes.Pill)
+                        .height(32.dp)
+                        .background(
+                            Color(0xFF62B5FF),
+                            CircleShape
+                        )
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
+
+                Spacer(Modifier.width(9.dp))
+
+                Column(Modifier.weight(1f)) {
                     Text(
-                        text = "MEMBALAS PESAN",
-                        color = SyndicColors.InkMuted,
+                        "MEMBALAS PESAN",
+                        color = Color(0xFF9BCBFF),
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
+                        fontSize = 9.sp,
                         fontWeight = FontWeight.Bold
                     )
+
                     Text(
-                        text = replyPreview.take(60),
-                        color = SyndicColors.PureBlack,
+                        replyPreview.take(60),
+                        color = Color.White,
                         fontSize = 12.sp,
                         maxLines = 1
                     )
                 }
-                Box(
+
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Batal balas",
+                    tint = SyndicColors.InkMuted,
                     modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
                         .clickable(onClick = onCancelReply)
-                        .padding(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Batal Balas",
-                        tint = SyndicColors.PureBlack,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+                        .padding(7.dp)
+                )
             }
         }
 
-        // Expandable Attachment Options Menu (2-column grid)
-        AnimatedVisibility(
-            visible = showAttachmentMenu,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
+        if (showAttachmentMenu) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(8.dp)
-                    .clip(SyndicShapes.Card)
-                    .background(SyndicColors.Surface)
-                    .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .shadow(16.dp, RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xFF101D30))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        AttachmentOptionButton(
-                            icon = Icons.Default.Photo,
-                            label = "FOTO",
-                            onClick = {
-                                showAttachmentMenu = false
-                                onPickPhoto()
-                            }
-                        )
+                Text("Lampiran & Emoji", color = SyndicColors.Ice, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    AttachmentGridOption(Icons.Default.Photo, "Foto", Color(0xFF456A93)) {
+                        showAttachmentMenu = false
+                        onPickPhoto()
                     }
-                    Box(modifier = Modifier.weight(1f)) {
-                        AttachmentOptionButton(
-                            icon = Icons.Default.PhotoCamera,
-                            label = "KAMERA",
-                            onClick = {
-                                showAttachmentMenu = false
-                                onOpenCamera()
-                            }
-                        )
+                    AttachmentGridOption(Icons.Default.PhotoCamera, "Kamera", Color(0xFF497B83)) {
+                        showAttachmentMenu = false
+                        onOpenCamera()
+                    }
+                    AttachmentGridOption(Icons.Default.Description, "Dokumen", Color(0xFF3B6994)) {
+                        showAttachmentMenu = false
+                        onPickDocument()
+                    }
+                    AttachmentGridOption(Icons.Default.AudioFile, "Audio", Color(0xFF6D5D86)) {
+                        showAttachmentMenu = false
+                        onPickAudio()
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        AttachmentOptionButton(
-                            icon = Icons.Default.Description,
-                            label = "DOKUMEN",
-                            onClick = {
-                                showAttachmentMenu = false
-                                onPickDocument()
-                            }
-                        )
+                SyndicEmojiPicker(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(270.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF081321)),
+                    onEmojiPicked = { emoji ->
+                        textState += emoji
+                        onInputChange(textState)
+                        showAttachmentMenu = false
+                        onFocus()
+                        keyboardController?.show()
                     }
-                    Box(modifier = Modifier.weight(1f)) {
-                        AttachmentOptionButton(
-                            icon = Icons.Default.AudioFile,
-                            label = "AUDIO",
-                            onClick = {
-                                showAttachmentMenu = false
-                                onPickAudio()
-                            }
-                        )
-                    }
-                }
+                )
             }
         }
 
-        // Main Input Bar Row
+        // Composer stays at the bottom while its attachment panel expands above it.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(
+                    horizontal = 12.dp,
+                    vertical = 8.dp
+                ),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Attachment Toggle Button (No box border)
-            Box(
+
+            // Input field floats over the chat background as a glass capsule.
+            Row(
                 modifier = Modifier
-                    .clickable { showAttachmentMenu = !showAttachmentMenu }
-                    .padding(8.dp),
-                contentAlignment = Alignment.Center
+                    .weight(1f)
+                    .shadow(14.dp, RoundedCornerShape(26.dp))
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(Color(0xF51B2D49))
+                    .padding(
+                        horizontal = 13.dp,
+                        vertical = 10.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+
+                // Attachment button INSIDE input.
                 Icon(
                     imageVector = Icons.Default.AttachFile,
                     contentDescription = "Lampiran",
-                    tint = if (showAttachmentMenu) SyndicColors.PureBlack else SyndicColors.InkMuted,
-                    modifier = Modifier.size(22.dp)
+                    tint = if (showAttachmentMenu) Color(0xFF78BFFF) else Color.White,
+                    modifier = Modifier
+                        .size(25.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            val opening = !showAttachmentMenu
+                            showAttachmentMenu = opening
+                            if (opening) keyboardController?.hide()
+                            else {
+                                onFocus()
+                                keyboardController?.show()
+                            }
+                        }
                 )
-            }
 
-            Spacer(modifier = Modifier.width(4.dp))
+                Spacer(Modifier.width(10.dp))
 
-            // Kotak input: sudut lembut (bukan pil) agar tidak membulat saat teks
-            // panjang, dengan tinggi minimum tetap agar tidak mengecil saat mulai
-            // mengetik. Placeholder dirender via decorationBox supaya metrik
-            // (fontSize + lineHeight) identik dengan teks asli.
-            val fieldTextStyle = TextStyle(
-                color = SyndicColors.PureBlack,
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                fontFamily = FontFamily.SansSerif
-            )
-            val textFieldModifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 19.dp)
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(SyndicShapes.Field)
-                    .background(SyndicColors.SurfaceElevated)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                contentAlignment = Alignment.CenterStart
-            ) {
+                val fieldStyle = TextStyle(
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    lineHeight = 19.sp,
+                    fontFamily = FontFamily.SansSerif
+                )
+
                 BasicTextField(
                     value = textState,
-                    onValueChange = { newText ->
-                        textState = newText
-                        onInputChange(newText)
+                    onValueChange = {
+                        textState = it
+                        onInputChange(it)
                     },
                     enabled = !uploading,
-                    cursorBrush = SolidColor(SyndicColors.PureBlack),
-                    textStyle = fieldTextStyle,
+                    cursorBrush = SolidColor(Color.White),
+                    textStyle = fieldStyle,
                     minLines = 1,
                     maxLines = 6,
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences
                     ),
-                    modifier = textFieldModifier,
-                    decorationBox = { innerTextField ->
-                        if (textState.isEmpty()) {
-                            Text(
-                                text = if (uploading) "MENGUNGGAH MEDIA..." else "Ketik pesan... (p = PING!!!)",
-                                style = fieldTextStyle.copy(color = SyndicColors.InkSubtle)
-                            )
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 20.dp)
+                        .onFocusChanged { state ->
+                            if (state.isFocused) showAttachmentMenu = false
                         }
-                        innerTextField()
+                        .then(
+                            if (focusRequester != null)
+                                Modifier.focusRequester(focusRequester)
+                            else Modifier
+                        ),
+                    decorationBox = { innerTextField ->
+                        Box {
+                            if (textState.isEmpty()) {
+                                Text(
+                                    text = if (uploading)
+                                        "MENGUNGGAH MEDIA..."
+                                    else
+                                        "Ketik pesan...",
+                                    style = fieldStyle.copy(
+                                        color = Color(0xFFB5C9DF)
+                                    )
+                                )
+                            }
+                            innerTextField()
+                        }
                     }
+                )
+
+                Spacer(Modifier.width(6.dp))
+
+                Icon(
+                    imageVector = Icons.Default.PhotoCamera,
+                    contentDescription = "Buka kamera",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(23.dp)
+                        .clickable {
+                            onOpenCamera()
+                        }
                 )
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
-
-            // Send / Rekam (mic) Button
+            // Second part: separate floating send/microphone button.
             val canSend = textState.isNotBlank() && !uploading
             val showMic = textState.isBlank() && !uploading
+
             Box(
                 modifier = Modifier
-                    .clickable(enabled = canSend || showMic) {
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (canSend || uploading)
+                            Color(0xFF0678E8)
+                        else
+                            Color(0x75425289)
+                    )
+                    .clickable(
+                        enabled = canSend || showMic
+                    ) {
                         if (canSend) {
-                            val toSend = textState
+                            val message = textState
                             textState = ""
-                            onSend(toSend)
+                            onSend(message)
                         } else if (showMic) {
                             onMicClick()
                         }
-                    }
-                    .padding(8.dp),
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                if (showMic) {
-                    Icon(
-                        imageVector = Icons.Default.Mic,
-                        contentDescription = "Rekam pesan suara",
-                        tint = SyndicColors.PureBlack,
-                        modifier = Modifier.size(22.dp)
+                if (uploading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(21.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
                     )
                 } else {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Kirim",
-                        tint = if (canSend) SyndicColors.PureBlack else SyndicColors.InkSubtle,
+                        imageVector = if (showMic)
+                            Icons.Default.Mic
+                        else
+                            Icons.AutoMirrored.Filled.Send,
+                        contentDescription = if (showMic)
+                            "Rekam pesan suara"
+                        else
+                            "Kirim pesan",
+                        tint = Color.White,
                         modifier = Modifier.size(22.dp)
                     )
                 }
             }
         }
     }
+
+
 }
 
 /**
- * Bilah rekaman voice note: timer, indikator pulse, waveform live, batal & kirim.
+ * Attachment menu option.
+ */
+@Composable
+private fun AttachmentGridOption(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    color: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+        modifier = Modifier
+            .width(70.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .background(color),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(25.dp)
+            )
+        }
+
+        Text(
+            text = label,
+            color = SyndicColors.Ice,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+/**
+ * Voice recording bar.
  */
 @Composable
 private fun RecordingBar(
@@ -370,12 +457,18 @@ private fun RecordingBar(
     onCancel: () -> Unit,
     onSend: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "recording_pulse")
+    val infiniteTransition = rememberInfiniteTransition(
+        label = "recording_pulse"
+    )
+
     val dotAlpha by infiniteTransition.animateFloat(
         initialValue = 0.3f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(700, easing = LinearEasing),
+            animation = tween(
+                700,
+                easing = LinearEasing
+            ),
             repeatMode = RepeatMode.Reverse
         ),
         label = "recording_dot"
@@ -384,33 +477,32 @@ private fun RecordingBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(8.dp),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
+        Icon(
+            imageVector = Icons.Default.Close,
+            contentDescription = "Batal merekam",
+            tint = Color(0xFFDC2626),
             modifier = Modifier
+                .size(38.dp)
                 .clip(CircleShape)
                 .clickable(onClick = onCancel)
-                .padding(8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "Batal merekam",
-                tint = Color(0xFFDC2626),
-                modifier = Modifier.size(22.dp)
-            )
-        }
+                .padding(9.dp)
+        )
 
-        Spacer(modifier = Modifier.width(2.dp))
+        Spacer(Modifier.width(4.dp))
 
         Box(
             modifier = Modifier
                 .size(9.dp)
-                .background(Color(0xFFDC2626).copy(alpha = dotAlpha), CircleShape)
+                .background(
+                    Color(0xFFDC2626).copy(alpha = dotAlpha),
+                    CircleShape
+                )
         )
 
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(Modifier.width(9.dp))
 
         Text(
             text = formatVoiceDuration(elapsedMs.toInt()),
@@ -420,7 +512,7 @@ private fun RecordingBar(
             fontWeight = FontWeight.Bold
         )
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
 
         SyndicVoiceWaveform(
             waveform = waveform,
@@ -432,52 +524,22 @@ private fun RecordingBar(
                 .height(26.dp)
         )
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
 
         Box(
             modifier = Modifier
+                .size(42.dp)
                 .clip(CircleShape)
-                .clickable(onClick = onSend)
-                .padding(8.dp),
+                .background(SyndicColors.PureBlack)
+                .clickable(onClick = onSend),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.Send,
                 contentDescription = "Kirim voice note",
-                tint = SyndicColors.PureBlack,
-                modifier = Modifier.size(22.dp)
+                tint = SyndicColors.PureWhite,
+                modifier = Modifier.size(20.dp)
             )
         }
-    }
-}
-
-@Composable
-private fun AttachmentOptionButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(SyndicShapes.Field)
-            .background(SyndicColors.SurfaceElevated)
-            .clickable(onClick = onClick)
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = SyndicColors.PureBlack,
-            modifier = Modifier.size(18.dp)
-        )
-        Text(
-            text = label,
-            color = SyndicColors.PureBlack,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold
-        )
     }
 }

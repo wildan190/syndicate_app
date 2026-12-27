@@ -147,7 +147,9 @@ defmodule SyndicCore.Circles do
   end
 
   def member?(circle_id, user_id) do
-    Repo.exists?(from m in CircleMember, where: m.circle_id == ^circle_id and m.user_id == ^user_id)
+    Repo.exists?(
+      from m in CircleMember, where: m.circle_id == ^circle_id and m.user_id == ^user_id
+    )
   end
 
   def get_circle(circle_id), do: Repo.get(Circle, circle_id)
@@ -163,12 +165,15 @@ defmodule SyndicCore.Circles do
         else
           Repo.transaction(fn ->
             Repo.delete_all(from m in CircleMember, where: m.circle_id == ^circle.id)
+
             Repo.delete_all(
               from m in SyndicCore.Relay.Message,
                 where: m.room_type == "circle" and m.room_id == ^circle.id
             )
+
             Repo.delete(circle)
           end)
+
           {:ok, circle}
         end
     end

@@ -2,6 +2,9 @@ defmodule SyndicCoreWeb.RelayController do
   use SyndicCoreWeb, :controller
 
   alias SyndicCore.{Relay, Rooms}
+  alias SyndicCore.Accounts.User
+  alias SyndicCore.Directs.DirectChat
+  alias SyndicCore.Repo
   alias SyndicCoreWeb.ErrorJSON
 
   # Pesan direct & circle berbagi alur yang sama; hanya prefiks path yang beda:
@@ -19,7 +22,8 @@ defmodule SyndicCoreWeb.RelayController do
     case resolved do
       {:ok, room} ->
         {:ok, messages} = Relay.list_pending_messages(conn.assigns.current_user, room)
-        json(conn, %{messages: Enum.map(messages, &message_json/1)})
+        viewer = conn.assigns.current_user
+        json(conn, %{messages: Enum.map(messages, &message_json(&1, viewer))})
 
       {:error, :not_found} ->
         conn |> put_status(:not_found) |> json(%{error: "room_not_found"})
@@ -44,13 +48,15 @@ defmodule SyndicCoreWeb.RelayController do
           {:ok, msg} ->
             conn
             |> put_status(:created)
-            |> json(%{message: message_json(msg)})
+            |> json(%{message: message_json(msg, conn.assigns.current_user)})
 
           {:error, :forbidden} ->
             conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
 
           {:error, %Ecto.Changeset{} = changeset} ->
-            conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
+            conn
+            |> put_status(:unprocessable_entity)
+            |> json(%{errors: ErrorJSON.translate_errors(changeset)})
         end
 
       {:error, :not_found} ->
@@ -76,7 +82,16 @@ defmodule SyndicCoreWeb.RelayController do
           {:ok, msg} ->
             conn
             |> put_status(:created)
-            |> json(%{ping: %{id: msg.id, room_type: msg.room_type, room_id: msg.room_id, sender_id: msg.sender_id, body: msg.body, inserted_at: msg.inserted_at}})
+            |> json(%{
+              ping: %{
+                id: msg.id,
+                room_type: msg.room_type,
+                room_id: msg.room_id,
+                sender_id: msg.sender_id,
+                body: msg.body,
+                inserted_at: msg.inserted_at
+              }
+            })
 
           {:error, :forbidden} ->
             conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
@@ -95,7 +110,9 @@ defmodule SyndicCoreWeb.RelayController do
 
     case Relay.ack_message(conn.assigns.current_user, message_id, ack_type) do
       {:ok, msg} ->
-        json(conn, %{message: %{id: msg.id, delivered_at: msg.delivered_at, read_at: msg.read_at}})
+        viewer = conn.assigns.current_user
+        read_at = if read_receipt_visible?(msg, viewer), do: msg.read_at, else: nil
+        json(conn, %{message: %{id: msg.id, delivered_at: msg.delivered_at, read_at: read_at}})
 
       {:error, :not_found} ->
         conn |> put_status(:not_found) |> json(%{error: "message_not_found"})
@@ -118,7 +135,7 @@ defmodule SyndicCoreWeb.RelayController do
     end
   end
 
-  defp message_json(m) do
+  defp message_json(m, viewer) do
     %{
       id: m.id,
       room_type: m.room_type,
@@ -129,9 +146,31 @@ defmodule SyndicCoreWeb.RelayController do
       body: m.body,
       metadata: m.metadata,
       delivered_at: m.delivered_at,
-      read_at: m.read_at,
+      read_at: if(read_receipt_visible?(m, viewer), do: m.read_at, else: nil),
       expires_at: m.expires_at,
       inserted_at: m.inserted_at
     }
+  end
+
+  defp read_receipt_visible?(message, %User{read_receipts_enabled: true} = viewer) do
+    sender = Repo.get(User, message.sender_id)
+
+    sender_enabled? = match?(%User{read_receipts_enabled: true}, sender)
+
+    sender_enabled? and
+      (message.room_type != "direct" or direct_both_receipts_enabled?(message.room_id, viewer.id))
+  end
+
+  defp read_receipt_visible?(_, _), do: false
+
+  defp direct_both_receipts_enabled?(direct_id, viewer_id) do
+    case Repo.get(DirectChat, direct_id) do
+      %DirectChat{} = direct ->
+        peer_id = if direct.user_a_id == viewer_id, do: direct.user_b_id, else: direct.user_a_id
+        match?(%User{read_receipts_enabled: true}, Repo.get(User, peer_id))
+
+      _ ->
+        false
+    end
   end
 end

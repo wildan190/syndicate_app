@@ -1,5 +1,6 @@
 package com.jetamp.syndicate_app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -8,18 +9,25 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ChatBubble
-import androidx.compose.material.icons.filled.FiberNew
-import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -30,9 +38,13 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,7 +66,6 @@ import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 import com.jetamp.syndicate_app.ui.theme.SyndicTextField
-import com.jetamp.syndicate_app.ui.viewmodel.ChatFilter
 import com.jetamp.syndicate_app.ui.viewmodel.ChatsViewModel
 import com.jetamp.syndicate_app.ui.viewmodel.ChatsViewModelFactory
 
@@ -74,6 +85,7 @@ fun ChatsTab(
     var showNewChatSheet by remember { mutableStateOf(false) }
     var newChatSearch by remember { mutableStateOf("") }
     var pendingDeleteCircle by remember { mutableStateOf<CircleItem?>(null) }
+    var expandedChatSections by remember { mutableStateOf(setOf("private")) }
 
     val viewModel: ChatsViewModel = viewModel(
         factory = ChatsViewModelFactory(api, currentUser.id)
@@ -109,9 +121,7 @@ fun ChatsTab(
         }
     }
 
-    val filteredCircles = uiState.circles.filter { circle ->
-        if (circle.isArchived != uiState.showArchived) return@filter false
-
+    val searchMatchedCircles = uiState.circles.filter { circle ->
         val peer = uiState.peerMap[circle.id]
         val isDirect = circle.kind == "direct" || circle.memberCount <= 2
         val titleName = if (isDirect) {
@@ -125,204 +135,132 @@ fun ChatsTab(
             circle.name.contains(q, ignoreCase = true) ||
             (peer?.pin?.contains(q, ignoreCase = true) == true)
 
-        if (!matchesSearch) return@filter false
-
-        val hasUnread = uiState.unreadMap[circle.id] == true
-
-        when (uiState.filterTab) {
-            ChatFilter.ALL -> true
-            ChatFilter.DIRECT -> isDirect
-            ChatFilter.GROUP -> !isDirect
-            ChatFilter.UNREAD -> hasUnread
-        }
+        matchesSearch
     }
+    val unreadCircles = searchMatchedCircles.filter { !it.isArchived && uiState.unreadMap[it.id] == true }
+    val privateCircles = searchMatchedCircles.filter {
+        !it.isArchived && (it.kind == "direct" || it.memberCount <= 2)
+    }
+    val groupCircles = searchMatchedCircles.filter {
+        !it.isArchived && !(it.kind == "direct" || it.memberCount <= 2)
+    }
+    val archivedCircles = searchMatchedCircles.filter { it.isArchived }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(SyndicColors.PureWhite)
+            .background(Color.Transparent)
     ) {
         // Konten utama. Blur pratinjau ditangani di MainRoot sebagai SATU lapisan
         // untuk seluruh layar, sehingga di sini tidak ada blur per-elemen (yang
         // tadinya memunculkan garis batas).
         Box(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // 1 Section, 2 Parts: Primary buttons ("Semua" & "Grup") + Dropdown/Select Option ("Pribadi" & "Baru")
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 14.dp, bottom = 108.dp)
                 ) {
-                    val primaryTabs = listOf(
-                        ChatFilter.ALL to "Semua",
-                        ChatFilter.GROUP to "Grup"
-                    )
-                    primaryTabs.forEach { (tab, label) ->
-                        val active = uiState.filterTab == tab
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(SyndicShapes.Pill)
-                                .background(if (active) SyndicColors.PureBlack else SyndicColors.SurfaceElevated)
-                                .clickable { viewModel.onFilterTabChange(tab) }
-                                .padding(vertical = 10.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (active) SyndicColors.PureWhite else SyndicColors.InkMuted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                    item(key = "section_private") {
+                        ChatSectionHeader(
+                            title = "PRIBADI",
+                            count = privateCircles.size,
+                            icon = Icons.Default.Person,
+                            expanded = "private" in expandedChatSections,
+                            onClick = { expandedChatSections = toggleChatSection(expandedChatSections, "private") }
+                        )
+                    }
+                    if ("private" in expandedChatSections) {
+                        if (privateCircles.isEmpty()) {
+                            item(key = "empty_private") { EmptyChatSection("Belum ada chat pribadi") }
+                        } else {
+                            chatRows("private", privateCircles, api, currentUser, uiState.peerMap, uiState.lastMessageMap, uiState.unreadMap,
+                                onOpenCircle, { viewModel.togglePin(it) }, { viewModel.toggleArchive(it) }, { pendingDeleteCircle = it },
+                                { previewCircle = it })
                         }
                     }
 
-                    // Select option "Pribadi"/"Baru" — ikon saja, tanpa caption.
-                    val isSecondaryActive = uiState.filterTab == ChatFilter.DIRECT || uiState.filterTab == ChatFilter.UNREAD
-                    var dropdownExpanded by remember { mutableStateOf(false) }
-
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .clip(SyndicShapes.Pill)
-                                .background(if (isSecondaryActive) SyndicColors.PureBlack else SyndicColors.SurfaceElevated)
-                                .clickable { dropdownExpanded = true }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FilterList,
-                                contentDescription = "Filter Pribadi / Baru",
-                                tint = if (isSecondaryActive) SyndicColors.PureWhite else SyndicColors.InkMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        DropdownMenu(
-                            expanded = dropdownExpanded,
-                            onDismissRequest = { dropdownExpanded = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Pribadi", fontSize = 13.sp) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Person,
-                                        contentDescription = null,
-                                        tint = SyndicColors.PureBlack,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                },
-                                onClick = {
-                                    dropdownExpanded = false
-                                    viewModel.onFilterTabChange(ChatFilter.DIRECT)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Baru (Belum Dibaca)", fontSize = 13.sp) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.FiberNew,
-                                        contentDescription = null,
-                                        tint = SyndicColors.PureBlack,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                },
-                                onClick = {
-                                    dropdownExpanded = false
-                                    viewModel.onFilterTabChange(ChatFilter.UNREAD)
-                                }
-                            )
+                    item(key = "section_unread") {
+                        ChatSectionHeader(
+                            title = "BELUM DIBACA",
+                            count = unreadCircles.size,
+                            icon = Icons.Default.DoneAll,
+                            expanded = "unread" in expandedChatSections,
+                            unread = true,
+                            onClick = { expandedChatSections = toggleChatSection(expandedChatSections, "unread") }
+                        )
+                    }
+                    if ("unread" in expandedChatSections) {
+                        if (unreadCircles.isEmpty()) {
+                            item(key = "empty_unread") { EmptyChatSection("Tidak ada pesan belum dibaca") }
+                        } else {
+                            chatRows("unread", unreadCircles, api, currentUser, uiState.peerMap, uiState.lastMessageMap, uiState.unreadMap,
+                                onOpenCircle, { viewModel.togglePin(it) }, { viewModel.toggleArchive(it) }, { pendingDeleteCircle = it },
+                                { previewCircle = it })
                         }
                     }
-                }
 
-                // Jika filter GRUP aktif, tampilkan kartu "Buat Circle".
-                AnimatedVisibility(
-                    visible = uiState.filterTab == ChatFilter.GROUP,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(16.dp)
-                            .fillMaxWidth()
-                            .shadow(3.dp, SyndicShapes.Card)
-                            .clip(SyndicShapes.Card)
-                            .background(SyndicColors.PureWhite)
-                            .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
-                            .padding(16.dp)
-                    ) {
-                        SyndicTextField(
-                            value = uiState.newCircleName,
-                            onValueChange = { viewModel.onNewCircleNameChange(it) },
-                            label = "Nama Circle / Grup Baru (Maks 30 Anggota)",
-                            placeholder = "cth. Inner Syndicate"
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        SyndicButton(
-                            text = "Buat Circle",
-                            enabled = uiState.newCircleName.isNotBlank(),
-                            onClick = { viewModel.createCircle() },
-                            modifier = Modifier.fillMaxWidth()
+                    item(key = "section_groups") {
+                        ChatSectionHeader(
+                            title = "GRUP",
+                            count = groupCircles.size,
+                            icon = Icons.Default.People,
+                            expanded = "groups" in expandedChatSections,
+                            onClick = { expandedChatSections = toggleChatSection(expandedChatSections, "groups") }
                         )
                     }
-                }
+                    if ("groups" in expandedChatSections) {
+                        item(key = "create_group") {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                    .fillMaxWidth().clip(SyndicShapes.Card)
+                                    .background(Color(0xFF101D30)).padding(14.dp)
+                            ) {
+                                SyndicTextField(
+                                    value = uiState.newCircleName,
+                                    onValueChange = { viewModel.onNewCircleNameChange(it) },
+                                    label = "Nama grup",
+                                    placeholder = "Buat grup baru"
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                SyndicButton(
+                                    text = "Buat Grup",
+                                    enabled = uiState.newCircleName.isNotBlank(),
+                                    onClick = { viewModel.createCircle() },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                        if (groupCircles.isEmpty()) {
+                            item(key = "empty_groups") { EmptyChatSection("Belum ada grup") }
+                        } else {
+                            chatRows("groups", groupCircles, api, currentUser, uiState.peerMap, uiState.lastMessageMap, uiState.unreadMap,
+                                onOpenCircle, { viewModel.togglePin(it) }, { viewModel.toggleArchive(it) }, { pendingDeleteCircle = it },
+                                { previewCircle = it })
+                        }
+                    }
 
-                if (uiState.error != null) {
-                    Text(
-                        text = uiState.error!!,
-                        color = SyndicColors.Silver,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                if (filteredCircles.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (uiState.showArchived) "Tidak ada chat terarsip." else "Tidak ada chat yang ditemukan.",
-                            color = SyndicColors.InkSubtle,
-                            fontSize = 13.sp
+                    item(key = "section_archive") {
+                        ChatSectionHeader(
+                            title = "ARSIP",
+                            count = archivedCircles.size,
+                            icon = Icons.Default.Archive,
+                            expanded = "archive" in expandedChatSections,
+                            onClick = { expandedChatSections = toggleChatSection(expandedChatSections, "archive") }
                         )
                     }
-                } else {
-                    val chatsListState = rememberLazyListState()
-                    LazyColumn(
-                        state = chatsListState,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    ) {
-                        items(filteredCircles, key = { it.id }) { circle ->
-                            val peer = uiState.peerMap[circle.id]
-                            val lastMsg = uiState.lastMessageMap[circle.id]
-                            val hasUnread = uiState.unreadMap[circle.id] == true
-                            SwipeableCircleRow(
-                                api = api,
-                                circle = circle,
-                                peerUser = peer,
-                                lastMessage = lastMsg,
-                                hasUnread = hasUnread,
-                                onOpen = { onOpenCircle(circle) },
-                                onPin = { viewModel.togglePin(circle.id) },
-                                onArchive = { viewModel.toggleArchive(circle.id) },
-                                onDelete = { pendingDeleteCircle = circle },
-                                onPreviewStart = { previewCircle = circle },
-                                onPreviewEnd = { previewCircle = null }
-                            )
-                            SyndicDivider()
+                    if ("archive" in expandedChatSections) {
+                        if (archivedCircles.isEmpty()) {
+                            item(key = "empty_archive") { EmptyChatSection("Arsip masih kosong") }
+                        } else {
+                            chatRows("archive", archivedCircles, api, currentUser, uiState.peerMap, uiState.lastMessageMap, uiState.unreadMap,
+                                onOpenCircle, { viewModel.togglePin(it) }, { viewModel.toggleArchive(it) }, { pendingDeleteCircle = it },
+                                { previewCircle = it })
+                        }
+                    }
+                    uiState.error?.let { errorMessage ->
+                        item(key = "chats_error") {
+                            Text(errorMessage, color = SyndicColors.Silver, fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp))
                         }
                     }
                 }
@@ -333,10 +271,11 @@ fun ChatsTab(
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(20.dp)
+                    // Keep the action comfortably above the floating navigation pill.
+                    .padding(end = 20.dp, bottom = 112.dp)
                     .shadow(6.dp, SyndicShapes.Pill)
                     .clip(SyndicShapes.Pill)
-                    .background(SyndicColors.PureBlack)
+                    .background(SyndicColors.Accent)
                     .clickable {
                         newChatSearch = ""
                         showNewChatSheet = true
@@ -397,7 +336,13 @@ fun ChatsTab(
             onDismissRequest = { pendingDeleteCircle = null },
             title = { Text("Hapus seluruh percakapan?") },
             text = {
-                Text("Chat dengan ${circle.name} dan semua pesannya akan dihapus.")
+                Text(
+                    if (circle.kind.equals("direct", ignoreCase = true)) {
+                        "Chat dengan ${circle.name} akan disembunyikan hanya di perangkat ini. Pesan dan foto yang tersimpan lokal tetap ada; lawan chat tidak terpengaruh."
+                    } else {
+                        "Grup ${circle.name} dan seluruh percakapannya akan dihapus untuk semua anggota."
+                    }
+                )
             },
             confirmButton = {
                 TextButton(
@@ -411,6 +356,276 @@ fun ChatsTab(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteCircle = null }) {
+                    Text("Tidak")
+                }
+            }
+        )
+    }
+
+
+}
+
+private fun toggleChatSection(current: Set<String>, key: String): Set<String> =
+    if (key in current) current - key else current + key
+
+@Composable
+private fun ChatSectionHeader(
+    title: String,
+    count: Int,
+    icon: ImageVector,
+    expanded: Boolean,
+    unread: Boolean = false,
+    onClick: () -> Unit
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "Tutup $title" else "Buka $title",
+                tint = SyndicColors.MutedIce,
+                modifier = Modifier.size(19.dp)
+            )
+            Icon(icon, null, tint = SyndicColors.MutedIce, modifier = Modifier.size(17.dp))
+            Text(
+                text = title,
+                color = SyndicColors.MutedIce,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.5.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text("($count)", color = SyndicColors.MutedIce, fontSize = 12.sp)
+            if (unread && count > 0) {
+                Box(
+                    Modifier.size(28.dp).clip(SyndicShapes.Pill).background(SyndicColors.Accent),
+                    contentAlignment = Alignment.Center
+                ) { Text("$count", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = SyndicColors.MutedIce,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        SyndicDivider()
+    }
+}
+
+@Composable
+private fun EmptyChatSection(message: String) {
+    Text(
+        text = message,
+        color = SyndicColors.InkSubtle,
+        fontSize = 12.sp,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 54.dp, vertical = 14.dp)
+    )
+}
+
+private fun LazyListScope.chatRows(
+    sectionKey: String,
+    circles: List<CircleItem>,
+    api: SyndicApiClient,
+    currentUser: UserProfile,
+    peerMap: Map<String, ContactUser>,
+    lastMessageMap: Map<String, com.jetamp.syndicate_app.data.MessageItem>,
+    unreadMap: Map<String, Boolean>,
+    onOpen: (CircleItem) -> Unit,
+    onPin: (String) -> Unit,
+    onArchive: (String) -> Unit,
+    onDelete: (CircleItem) -> Unit,
+    onPreview: (CircleItem?) -> Unit
+) {
+    items(circles, key = { "${sectionKey}_${it.id}" }) { circle ->
+        Box(
+            modifier = Modifier.holdToPreview(
+                key = "${sectionKey}_${circle.id}",
+                onStart = { onPreview(circle) },
+                onEnd = { onPreview(null) }
+            )
+        ) {
+            SwipeableCircleRow(
+                api = api,
+                circle = circle,
+                currentUserId = currentUser.id,
+                peerUser = peerMap[circle.id],
+                lastMessage = lastMessageMap[circle.id],
+                hasUnread = unreadMap[circle.id] == true,
+                onOpen = { onOpen(circle) },
+                onPin = { onPin(circle.id) },
+                onArchive = { onArchive(circle.id) },
+                onDelete = { onDelete(circle) }
+            )
+        }
+        SyndicDivider()
+    }
+}
+
+/**
+ * Layar daftar chat terarsip: ruang yang disembunyikan dari daftar chat utama.
+ * Aksi per baris memakai gesture yang sama dengan daftar utama — geser untuk
+ * pin/hapus, dan aksi arsip pada baris ini berarti "KELUARKAN DARI ARSIP"
+ * (toggle arsip kembali ke daftar utama).
+ */
+@Composable
+private fun ArchivedChatsScreen(
+    api: SyndicApiClient,
+    currentUser: UserProfile,
+    circles: List<CircleItem>,
+    peerMap: Map<String, ContactUser>,
+    lastMessageMap: Map<String, com.jetamp.syndicate_app.data.MessageItem>,
+    unreadMap: Map<String, Boolean>,
+    onBack: () -> Unit,
+    onOpen: (CircleItem) -> Unit,
+    onUnarchive: (String) -> Unit,
+    onPin: (String) -> Unit,
+    onDeleteRoom: (String) -> Unit
+) {
+    var pendingDelete by remember { mutableStateOf<CircleItem?>(null) }
+
+    BackHandler { onBack() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SyndicColors.PureWhite)
+            .statusBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(SyndicColors.SurfaceElevated)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Kembali",
+                    tint = SyndicColors.PureBlack,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column {
+                Text(
+                    text = "CHAT ARSIP",
+                    color = SyndicColors.PureBlack,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    letterSpacing = 1.8.sp
+                )
+                Text(
+                    text = "${circles.size} RUANG TERARSIP",
+                    color = SyndicColors.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    letterSpacing = 1.sp
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .clip(SyndicShapes.Pill)
+                    .background(SyndicColors.SurfaceElevated)
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "SELESAI",
+                    color = SyndicColors.PureBlack,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+            }
+        }
+        SyndicDivider()
+
+        Text(
+            text = "Geser baris ke arah arsip untuk mengembalikan chat ke daftar utama.",
+            color = SyndicColors.InkSubtle,
+            fontSize = 11.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        )
+
+        if (circles.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Belum ada chat yang diarsipkan.",
+                    color = SyndicColors.InkSubtle,
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                items(circles, key = { it.id }) { circle ->
+                    SwipeableCircleRow(
+                        api = api,
+                        circle = circle,
+                        currentUserId = currentUser.id,
+                        peerUser = peerMap[circle.id],
+                        lastMessage = lastMessageMap[circle.id],
+                        hasUnread = unreadMap[circle.id] == true,
+                        onOpen = { onOpen(circle) },
+                        onPin = { onPin(circle.id) },
+                        // Toggle arsip pada layar ini = pulihkan ke daftar utama.
+                        onArchive = { onUnarchive(circle.id) },
+                        onDelete = { pendingDelete = circle },
+                        onPreviewStart = {},
+                        onPreviewEnd = {}
+                    )
+                    SyndicDivider()
+                }
+            }
+        }
+    }
+
+    pendingDelete?.let { circle ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Hapus seluruh percakapan?") },
+            text = {
+                Text(
+                    if (circle.kind.equals("direct", ignoreCase = true)) {
+                        "Chat dengan ${circle.name} akan disembunyikan hanya di perangkat ini. Pesan dan foto yang tersimpan lokal tetap ada; lawan chat tidak terpengaruh."
+                    } else {
+                        "Grup ${circle.name} dan seluruh percakapannya akan dihapus untuk semua anggota."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteRoom(circle.id)
+                        pendingDelete = null
+                    }
+                ) {
+                    Text("Ya, hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
                     Text("Tidak")
                 }
             }
@@ -523,25 +738,26 @@ fun ChatPreviewCard(
     }
     val messages = remember(circle.id) {
         api.localStore.getMessages(circle.roomType(), circle.id).takeLast(6).map { msg ->
-            val plainBody = if (msg.body.startsWith("[E2EE:v1]")) {
-                com.jetamp.syndicate_app.data.SyndicCrypt.decryptE2EE(msg.body, circle.id)
-            } else {
-                msg.body
-            }
+            val plainBody = com.jetamp.syndicate_app.data.SyndicCrypt.decryptE2EE(msg.body, circle.id)
             msg.copy(body = plainBody)
         }
     }
 
+    // Borderless: tanpa border dan tanpa shadow
     Column(
         modifier = Modifier
-            .widthIn(max = 420.dp)
-            .fillMaxWidth(0.9f)
-            .shadow(12.dp, SyndicShapes.Sheet)
+            .widthIn(max = 480.dp)
+            .fillMaxWidth(0.96f)
+            .aspectRatio(3f / 4f) // rasio tetap 3:4 (lebar : tinggi)
             .clip(SyndicShapes.Sheet)
             .background(SyndicColors.PureWhite)
-            .padding(18.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             UserAvatar(
                 api = api,
                 name = peerUser?.displayName ?: circle.name,
@@ -550,49 +766,51 @@ fun ChatPreviewCard(
                 size = 40.dp
             )
             Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = peerUser?.displayName ?: circle.name,
-                    color = SyndicColors.PureBlack,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
-                )
-            }
+            Text(
+                text = peerUser?.displayName ?: circle.name,
+                color = SyndicColors.PureBlack,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                maxLines = 1
+            )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
-        if (messages.isEmpty()) {
-            Text(
-                text = "Belum ada pesan dalam percakapan ini.",
-                color = SyndicColors.InkSubtle,
-                fontSize = 12.5.sp,
-                modifier = Modifier.padding(vertical = 16.dp)
-            )
-        } else {
-            // Area pesan memakai latar "background chat" yang sama dengan ruang chat,
-            // sehingga pratinjau terasa seperti cuplikan percakapan asli.
-            val areaHeight = (messages.size.coerceIn(1, 6) * 48 + 24).dp
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(areaHeight)
-                    .clip(RoundedCornerShape(16.dp))
-            ) {
-                SyndicLuxuryChatBackground {
-                    Column(
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            SyndicLuxuryChatBackground {
+                if (messages.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Belum ada pesan dalam percakapan ini.",
+                            color = SyndicColors.InkSubtle,
+                            fontSize = 13.sp
+                        )
+                    }
+                } else {
+                    // reverseLayout: pesan terbaru selalu terlihat di bawah
+                    LazyColumn(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(10.dp),
+                            .padding(horizontal = 12.dp),
+                        reverseLayout = true,
+                        userScrollEnabled = false,
+                        contentPadding = PaddingValues(vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        messages.forEach { msg ->
+                        items(messages.asReversed()) { msg ->
                             val isMine = msg.senderId == currentUser.id
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
                             ) {
-                                Box(
+                                Text(
+                                    text = msg.body,
+                                    color = if (isMine) SyndicColors.PureWhite else SyndicColors.PureBlack,
+                                    fontSize = 13.sp,
+                                    maxLines = 3,
                                     modifier = Modifier
                                         .widthIn(max = 280.dp)
                                         .background(
@@ -600,17 +818,54 @@ fun ChatPreviewCard(
                                             shape = SyndicShapes.Bubble
                                         )
                                         .padding(horizontal = 12.dp, vertical = 8.dp)
-                                ) {
-                                    Text(
-                                        text = msg.body,
-                                        color = if (isMine) SyndicColors.PureWhite else SyndicColors.PureBlack,
-                                        fontSize = 12.5.sp,
-                                        maxLines = 3
-                                    )
-                                }
+                                )
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Gesture tahan untuk pratinjau: tampil selama jari menempel,
+ * hilang hanya saat jari diangkat.
+ */
+private fun Modifier.holdToPreview(
+    key: Any,
+    onStart: () -> Unit,
+    onEnd: () -> Unit
+): Modifier = composed {
+    val start by rememberUpdatedState(onStart)
+    val end by rememberUpdatedState(onEnd)
+
+    // Key hanya id, jadi refresh data tidak me-restart gesture
+    pointerInput(key) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+
+            // Batal jika jari diangkat atau bergeser sebelum batas long press
+            val batal = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                while (true) {
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                    if (change == null || !change.pressed ||
+                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                    ) break
+                }
+                true
+            } ?: false
+
+            if (!batal) {
+                try {
+                    start()
+                    // Kunci sentuhan sampai semua jari benar-benar diangkat
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                } finally {
+                    end()
                 }
             }
         }

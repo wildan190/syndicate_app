@@ -2,6 +2,7 @@
 
 package com.jetamp.syndicate_app.ui.screens
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -73,6 +74,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.jetamp.syndicate_app.R
 import com.jetamp.syndicate_app.data.CircleItem
 import com.jetamp.syndicate_app.data.ContactItem
@@ -80,26 +84,37 @@ import com.jetamp.syndicate_app.data.FeedItem
 import com.jetamp.syndicate_app.data.SyndicApiClient
 import com.jetamp.syndicate_app.data.UserProfile
 import com.jetamp.syndicate_app.data.cacheProfile
+import com.jetamp.syndicate_app.data.syncFcmToken
 import com.jetamp.syndicate_app.data.cachedProfile
 import com.jetamp.syndicate_app.data.clearSession
 import com.jetamp.syndicate_app.data.getProfile
 import com.jetamp.syndicate_app.data.listCircles
+import com.jetamp.syndicate_app.data.listContacts
+import com.jetamp.syndicate_app.data.listFeed
+import com.jetamp.syndicate_app.data.listMessages
+import com.jetamp.syndicate_app.data.roomType
+import com.jetamp.syndicate_app.data.syncPendingOperations
 import com.jetamp.syndicate_app.data.SyndicPresenceSocket
 import com.jetamp.syndicate_app.ui.components.UserAvatar
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.awaitCancellation
 import java.io.File
 import kotlin.coroutines.cancellation.CancellationException
 
+@SuppressLint("UnusedBoxWithConstraintsScope")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainRoot(
     api: SyndicApiClient,
     incomingShare: List<Uri> = emptyList(),
-    onShareConsumed: () -> Unit = {}
+    onShareConsumed: () -> Unit = {},
+    openContactsRequest: Boolean = false,
+    onOpenContactsConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var currentUser by remember { mutableStateOf<UserProfile?>(null) }
@@ -111,6 +126,14 @@ fun MainRoot(
     // animasi keluar (predictive back) sebelum state benar-benar ditutup.
     var displayedCircle by remember { mutableStateOf<CircleItem?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(openContactsRequest) {
+        if (openContactsRequest) {
+            selectedCircle = null
+            selectedTab = 1
+            onOpenContactsConsumed()
+        }
+    }
 
     // Circle yang sedang dipratinjau (tap-hold di daftar chat). Saat tidak null,
     // SELURUH layar diblur satu kali dan kartu pratinjau dirender tajam di atasnya.
@@ -139,10 +162,6 @@ fun MainRoot(
     // Status konektivitas perangkat (dot merah/hijau di topbar). Bukan status login,
     // jadi kehilangan jaringan tidak pernah mengeluarkan user dari sesi.
     val isOnline = rememberIsOnline()
-
-    // Keyboard virtual terlihat: bottom bar disembunyikan agar tidak ada bar putih
-    // "mengambang" menempel di atas IME pada tab dengan input (Kontak/Momen/Profil).
-    val isImeVisible = WindowInsets.isImeVisible
 
     // Cached Feed state
     var cachedFeedList by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
@@ -207,6 +226,9 @@ fun MainRoot(
     }
 
     LaunchedEffect(Unit) {
+        // A process can be killed while an optimistic send is in flight. Restore
+        // those rows as retryable failures before the online sync loop starts.
+        withContext(Dispatchers.IO) { api.localStore.recoverInterruptedOutgoing() }
         if (api.token != null) {
             // Tampilkan profil tersimpan lebih dulu supaya saat perangkat offline
             // (getProfile gagal) user TIDAK ter-logout keluar ke AuthScreen.
@@ -219,6 +241,7 @@ fun MainRoot(
         // terlihat seperti "stuck" setelah rotasi ke landscape.
         isLoading = false
         if (api.token != null) {
+            api.syncFcmToken()
             api.getProfile().onSuccess {
                 currentUser = it
                 api.cacheProfile(it)
@@ -232,6 +255,51 @@ fun MainRoot(
         currentUser?.let { api.cacheProfile(it) }
     }
 
+    // A network transition refreshes every cached snapshot immediately, then
+    // drains durable local mutations. Retry only while an outbox item remains.
+    LaunchedEffect(isOnline, currentUser?.id) {
+        val userId = currentUser?.id
+        if (!isOnline || userId == null) return@LaunchedEffect
+        api.listCircles()
+        api.listContacts()
+        api.listFeed()
+        api.getProfile().onSuccess { refreshed ->
+            currentUser = refreshed
+            api.cacheProfile(refreshed)
+        }
+        api.syncPendingOperations()
+        var retryDelayMs = 1_000L
+        fun hasPendingWork(): Boolean = api.localStore.pendingOperations().isNotEmpty() ||
+            api.localStore.failedOutgoingMessages(userId).any { it.deliveredAt == "failed" }
+        while (isOnline && currentUser?.id == userId && hasPendingWork()) {
+            val result = api.syncPendingOperations()
+            if (result.isSuccess) retryDelayMs = 1_000L
+            else {
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
+            }
+        }
+    }
+
+    LaunchedEffect(isOnline, currentUser?.id) {
+        val userId = currentUser?.id ?: return@LaunchedEffect
+        api.localStore.changes.collect {
+            var retryDelayMs = 1_000L
+            fun hasPendingWork(): Boolean = api.localStore.pendingOperations().isNotEmpty() ||
+                api.localStore.failedOutgoingMessages(userId).isNotEmpty()
+            while (isOnline && currentUser?.id == userId && hasPendingWork()) {
+                val result = api.syncPendingOperations()
+                if (result.isSuccess) {
+                    retryDelayMs = 1_000L
+                    api.cachedProfile()?.let { currentUser = it }
+                } else {
+                    delay(retryDelayMs)
+                    retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
+                }
+            }
+        }
+    }
+
     // Socket kehadiran app-level: selama user login, satu websocket tetap hidup
     // sehingga server menandai user ONLINE dan user lain melihat statusnya
     // berubah realtime tanpa harus membuka ruang chat tertentu.
@@ -240,7 +308,21 @@ fun MainRoot(
         onDispose { presenceSocket.stop() }
     }
     LaunchedEffect(currentUser?.id) {
-        if (currentUser != null) presenceSocket.start() else presenceSocket.stop()
+        currentUser?.let { presenceSocket.start(it.id) } ?: presenceSocket.stop()
+    }
+
+    // Catch up SQLite previews and rejoin room topics whenever the process returns
+    // to the foreground. A live WebSocket can be suspended by Android in background.
+    LaunchedEffect(currentUser?.id, isOnline) {
+        val userId = currentUser?.id ?: return@LaunchedEffect
+        if (!isOnline) return@LaunchedEffect
+        ProcessLifecycleOwner.get().lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            api.syncFcmToken()
+            presenceSocket.reconnect()
+            val rooms = api.listCircles().getOrNull() ?: api.localStore.getRooms(userId)
+            rooms.forEach { room -> api.listMessages(room.roomType(), room.id) }
+            awaitCancellation()
+        }
     }
 
     // Tangani gambar yang dibagikan dari galeri: salin ke cache lokal dulu (agar
@@ -289,7 +371,7 @@ fun MainRoot(
                 .align(Alignment.Center)
                 .widthIn(max = if (isExpanded) 1280.dp else 720.dp)
                 .fillMaxHeight()
-                .background(SyndicColors.PureWhite)
+                .background(Color.Transparent)
         ) {
             // SATU lapisan blur untuk seluruh layar (topbar + konten tab + bottom
             // bar) saat pratinjau tap-hold aktif. Diblur sekali di level akar agar
@@ -411,14 +493,11 @@ fun MainRoot(
                                             }
                                         }
                                     }
-                                    AnimatedVisibility(
-                                        visible = !isImeVisible,
-                                        enter = fadeIn() + expandVertically(),
-                                        exit = fadeOut() + shrinkVertically()
-                                    ) {
-                                        SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
-                                    }
                                 }
+                                SyndicBottomBar(
+                                    selectedTab = selectedTab,
+                                    modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                                ) { selectedTab = it }
                             }
                             com.jetamp.syndicate_app.ui.theme.SyndicDivider(modifier = Modifier.fillMaxHeight().width(1.dp))
                             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
@@ -438,7 +517,7 @@ fun MainRoot(
                                     )
                                 } else {
                                     Box(
-                                        modifier = Modifier.fillMaxSize().background(SyndicColors.PureWhite),
+                                        modifier = Modifier.fillMaxSize().background(Color.Transparent),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
@@ -457,7 +536,7 @@ fun MainRoot(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(SyndicColors.PureWhite)
+                                .background(Color.Transparent)
                         ) {
                             Column(modifier = Modifier.fillMaxSize()) {
                                 // Top bar & bottom bar selalu ter-render (tidak dilepas saat ruang
@@ -545,14 +624,11 @@ fun MainRoot(
                                     }
                                 }
 
-                                AnimatedVisibility(
-                                    visible = !isImeVisible,
-                                    enter = fadeIn() + expandVertically(),
-                                    exit = fadeOut() + shrinkVertically()
-                                ) {
-                                    SyndicBottomBar(selectedTab = selectedTab, modifier = Modifier) { selectedTab = it }
-                                }
                             }
+                            SyndicBottomBar(
+                                selectedTab = selectedTab,
+                                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                            ) { selectedTab = it }
 
                             // Ruang chat ditempatkan di level akar (bukan di dalam halaman
                             // HorizontalPager) sehingga membuka chat dari tab mana pun hanya

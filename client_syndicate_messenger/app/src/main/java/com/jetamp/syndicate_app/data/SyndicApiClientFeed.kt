@@ -22,7 +22,7 @@ internal suspend fun SyndicApiClient.listFeed(): Result<List<FeedItem>> = withCo
     runCatching {
         val respJson = getJson("/api/feed")
         val arr = respJson.getJSONArray("feed")
-        List(arr.length()) { i ->
+        val feed = List(arr.length()) { i ->
             val f = arr.getJSONObject(i)
             FeedItem(
                 id = f.getString("id"),
@@ -37,6 +37,8 @@ internal suspend fun SyndicApiClient.listFeed(): Result<List<FeedItem>> = withCo
                 likedByMe = f.optBoolean("liked_by_me", false)
             )
         }
+        localStore.replaceServerFeed(feed)
+        feed
     }
 }
 
@@ -47,7 +49,7 @@ internal suspend fun SyndicApiClient.toggleFeedLike(postId: String): Result<Like
             LikeResult(
                 liked = respJson.getBoolean("liked"),
                 likesCount = respJson.getInt("likes_count")
-            )
+            ).also { localStore.updateFeedLike(postId, it.liked, it.likesCount) }
         }
     }
 
@@ -55,6 +57,7 @@ internal suspend fun SyndicApiClient.publishFeed(content: String): Result<Unit> 
     runCatching {
         val payload = JSONObject().apply { put("content", content) }
         postJson("/api/feed", payload, authenticated = true)
+        listFeed().getOrThrow()
         Unit
     }
 }

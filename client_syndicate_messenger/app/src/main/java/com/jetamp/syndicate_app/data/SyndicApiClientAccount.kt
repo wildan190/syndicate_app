@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -91,9 +92,50 @@ internal suspend fun SyndicApiClient.login(email: String, password: String): Res
             }
             val respJson = postJson("/api/auth/login", payload, authenticated = false)
             token = respJson.getString("token")
+            val fcmToken = prefs.getString("fcm_token", null)
+                ?: runCatching {
+                    com.google.android.gms.tasks.Tasks.await(com.google.firebase.messaging.FirebaseMessaging.getInstance().token)
+                }.onFailure { error ->
+                    Log.e("SyndicFCM", "Login token retrieval failed (${error.javaClass.simpleName}): ${error.message?.take(120)}")
+                }.getOrNull()
+            fcmToken?.let {
+                registerFcmToken(it)
+            } ?: Log.w("SyndicFCM", "Login completed without an available Firebase token")
             parseUser(respJson.getJSONObject("user"))
         }
     }
+
+internal suspend fun SyndicApiClient.registerFcmToken(fcmToken: String) = withContext(Dispatchers.IO) {
+    prefs.edit().putString("fcm_token", fcmToken).apply()
+    if (token.isNullOrBlank()) {
+        Log.i("SyndicFCM", "FCM token cached; registration waits for authenticated session")
+        return@withContext
+    }
+    runCatching {
+        putJson("/api/device/fcm-token", JSONObject().put("token", fcmToken))
+    }.onSuccess {
+        Log.i("SyndicFCM", "FCM token registration succeeded")
+    }.onFailure { error ->
+        val status = Regex("HTTP (\\d{3})").find(error.message.orEmpty())?.groupValues?.getOrNull(1)
+        Log.e(
+            "SyndicFCM",
+            "FCM token registration failed type=${error.javaClass.simpleName} http=${status ?: "none"}"
+        )
+    }
+}
+
+internal suspend fun SyndicApiClient.syncFcmToken() = withContext(Dispatchers.IO) {
+    if (token.isNullOrBlank()) {
+        Log.i("SyndicFCM", "Token sync skipped: no authenticated session")
+        return@withContext
+    }
+    val fcmToken = runCatching {
+        com.google.android.gms.tasks.Tasks.await(com.google.firebase.messaging.FirebaseMessaging.getInstance().token)
+    }.onFailure { error ->
+        Log.e("SyndicFCM", "Firebase token retrieval failed (${error.javaClass.simpleName}): ${error.message?.take(120)}")
+    }.getOrNull() ?: return@withContext
+    registerFcmToken(fcmToken)
+}
 
 internal suspend fun SyndicApiClient.getProfile(): Result<UserProfile> = withContext(Dispatchers.IO) {
     runCatching {
@@ -124,7 +166,7 @@ internal suspend fun SyndicApiClient.updateProfile(
             if (lastSeenPrivacy != null) put("last_seen_privacy", lastSeenPrivacy)
         }
         val respJson = patchJson("/api/profile", payload)
-        parseUser(respJson.getJSONObject("profile"))
+        parseUser(respJson.getJSONObject("profile")).also(::cacheProfile)
     }
 }
 

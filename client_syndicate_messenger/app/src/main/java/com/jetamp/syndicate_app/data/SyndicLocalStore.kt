@@ -7,12 +7,31 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
+import java.time.Instant
+import java.time.OffsetDateTime
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+
+data class LocalStoreChange(val roomType: String? = null, val roomId: String? = null)
 
 /**
  * Local SQLite storage + on-device media cache (optimized like WhatsApp: plaintext local storage for maximum scroll & query performance, transit encryption over WSS/TLS).
  */
 class SyndicLocalStore(private val context: Context) :
-    SQLiteOpenHelper(context, "syndic_local.db", null, 7) {
+    SQLiteOpenHelper(context, "syndic_local.db", null, 13) {
+
+    private val _changes = MutableSharedFlow<LocalStoreChange>(
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val changes: SharedFlow<LocalStoreChange> = _changes
+
+    private fun notifyChanged(roomType: String? = null, roomId: String? = null) {
+        _changes.tryEmit(LocalStoreChange(roomType, roomId))
+    }
 
     val mediaCacheDir: File by lazy {
         File(context.filesDir, "media_cache").apply { if (!exists()) mkdirs() }
@@ -55,7 +74,8 @@ class SyndicLocalStore(private val context: Context) :
                 duration_ms INTEGER DEFAULT 0,
                 waveform TEXT,
                 iv TEXT,
-                voice_storage_key TEXT
+                voice_storage_key TEXT,
+                local_paths TEXT
             )
             """.trimIndent()
         )
@@ -103,6 +123,18 @@ class SyndicLocalStore(private val context: Context) :
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE hidden_directs (
+                room_id TEXT PRIMARY KEY,
+                hidden_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE TABLE direct_history_resets (room_id TEXT PRIMARY KEY, reset_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE contact_cache (id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE pending_message_acks (message_id TEXT PRIMARY KEY, delivered_at TEXT, read_at TEXT, updated_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE pending_operations (id TEXT PRIMARY KEY, operation_type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)")
 
         db.execSQL(
             """
@@ -227,6 +259,31 @@ class SyndicLocalStore(private val context: Context) :
             db.execSQL("DELETE FROM circle_members WHERE circle_id IN (SELECT id FROM circles WHERE kind = 'direct')")
             db.execSQL("DELETE FROM circles WHERE kind = 'direct'")
         }
+        if (oldVersion < 8) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS hidden_directs (
+                    room_id TEXT PRIMARY KEY,
+                    hidden_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+        if (oldVersion < 9) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS direct_history_resets (room_id TEXT PRIMARY KEY, reset_at INTEGER NOT NULL)")
+        }
+        if (oldVersion < 10) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS contact_cache (id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        }
+        if (oldVersion < 11) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS pending_operations (id TEXT PRIMARY KEY, operation_type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)")
+        }
+        if (oldVersion < 12) {
+            db.execSQL("ALTER TABLE messages ADD COLUMN local_paths TEXT")
+        }
+        if (oldVersion < 13) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS pending_message_acks (message_id TEXT PRIMARY KEY, delivered_at TEXT, read_at TEXT, updated_at INTEGER NOT NULL)")
+        }
     }
 
     fun upsertCircles(circles: List<CircleItem>) {
@@ -254,6 +311,37 @@ class SyndicLocalStore(private val context: Context) :
         } finally {
             db.endTransaction()
         }
+        if (circles.isNotEmpty()) notifyChanged()
+    }
+
+    fun remapLocalCircle(localId: String, circle: CircleItem) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val flags = getCircleFlags(db, localId)
+            db.delete("circles", "id = ?", arrayOf(circle.id))
+            db.execSQL("UPDATE messages SET circle_id = ? WHERE room_type = 'circle' AND circle_id = ?", arrayOf(circle.id, localId))
+            db.execSQL("UPDATE hidden_messages SET circle_id = ? WHERE circle_id = ?", arrayOf(circle.id, localId))
+            db.execSQL("UPDATE circle_members SET circle_id = ? WHERE circle_id = ?", arrayOf(circle.id, localId))
+            db.delete("circles", "id = ?", arrayOf(localId))
+            val values = ContentValues().apply {
+                put("id", circle.id)
+                put("name", circle.name)
+                put("kind", circle.kind)
+                put("owner_id", circle.ownerId)
+                put("max_members", circle.maxMembers)
+                put("member_count", circle.memberCount)
+                put("is_pinned", if (flags.first) 1 else 0)
+                put("is_archived", if (flags.second) 1 else 0)
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("circles", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            replaceMembers(db, circle.id, circle.members)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged("circle", circle.id)
     }
 
     /**
@@ -262,9 +350,11 @@ class SyndicLocalStore(private val context: Context) :
      * sudah reset) tetap muncul dan mengirim pesan ke circle yang user bukan member -> 403.
      */
     fun syncCircles(circles: List<CircleItem>) {
+        val pendingDeletes = pendingCircleDeleteIds()
+        val syncedCircles = circles.filterNot { it.id in pendingDeletes }
         val db = writableDatabase
         val now = System.currentTimeMillis()
-        val keepIds = circles.map { it.id }.toSet()
+        val keepIds = syncedCircles.map { it.id }.toSet()
         db.beginTransaction()
         try {
             val stale = mutableListOf<String>()
@@ -280,7 +370,7 @@ class SyndicLocalStore(private val context: Context) :
                 db.delete("circle_members", "circle_id = ?", arrayOf(id))
                 db.delete("circles", "id = ?", arrayOf(id))
             }
-            circles.forEach { c ->
+            syncedCircles.forEach { c ->
                 val flags = getCircleFlags(db, c.id)
                 val cv = ContentValues().apply {
                     put("id", c.id)
@@ -302,6 +392,9 @@ class SyndicLocalStore(private val context: Context) :
         }
     }
 
+    fun pendingCircleDeleteIds(): Set<String> = pendingOperations().filter { it.type == "circle_delete" }
+        .mapNotNull { runCatching { JSONObject(it.payload).getString("circle_id") }.getOrNull() }.toSet()
+
     /** Menghapus seluruh data lokal (dipakai saat logout agar akun berikutnya tidak mewarisi data lama). */
     fun clearAllData() {
         val db = writableDatabase
@@ -313,10 +406,16 @@ class SyndicLocalStore(private val context: Context) :
             db.delete("circles", null, null)
             db.delete("directs", null, null)
             db.delete("feed_cache", null, null)
+            db.delete("hidden_directs", null, null)
+            db.delete("direct_history_resets", null, null)
+            db.delete("contact_cache", null, null)
+            db.delete("pending_operations", null, null)
+            db.delete("pending_message_acks", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        notifyChanged()
     }
 
     fun getCircles(): List<CircleItem> {
@@ -351,6 +450,43 @@ class SyndicLocalStore(private val context: Context) :
         return list
     }
 
+    /** Cached direct rooms for the app-level realtime inbox subscription. */
+    fun getDirectRooms(): List<CircleItem> {
+        val rooms = linkedMapOf<String, MutableList<ContactUser>>()
+        val names = mutableMapOf<String, String>()
+        readableDatabase.rawQuery(
+            "SELECT room_id, peer_id, peer_pin, peer_name, peer_presence, peer_avatar_url, peer_last_seen_at FROM directs ORDER BY updated_at DESC",
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val roomId = cur.getString(0)
+                if (isDirectHidden(roomId)) continue
+                rooms.getOrPut(roomId) { mutableListOf() }.add(
+                    ContactUser(
+                        id = cur.getString(1),
+                        pin = cur.getString(2),
+                        displayName = cur.getString(3),
+                        presence = cur.getString(4),
+                        avatarUrl = cur.getString(5),
+                        lastSeenAt = cur.getString(6)
+                    )
+                )
+                names[roomId] = cur.getString(3).ifBlank { "Chat Pribadi" }
+            }
+        }
+        return rooms.map { (roomId, peers) ->
+            CircleItem(
+                id = roomId,
+                name = names[roomId] ?: "Chat Pribadi",
+                kind = "direct",
+                ownerId = "",
+                maxMembers = 2,
+                memberCount = 2,
+                members = peers
+            )
+        }
+    }
+
     // ---------------- Direct chats (chat pribadi, terpisah dari circles) ----
 
     /**
@@ -381,6 +517,7 @@ class SyndicLocalStore(private val context: Context) :
         } finally {
             db.endTransaction()
         }
+        notifyChanged()
     }
 
     /** Simpan satu direct chat (dipakai saat memastikan room baru via /api/directs). */
@@ -393,6 +530,7 @@ class SyndicLocalStore(private val context: Context) :
         } finally {
             db.endTransaction()
         }
+        notifyChanged("direct", direct.id)
     }
 
     private fun upsertDirect(db: SQLiteDatabase, direct: CircleItem, now: Long) {
@@ -421,11 +559,65 @@ class SyndicLocalStore(private val context: Context) :
         try {
             db.delete("messages", "room_type = 'direct' AND circle_id = ?", arrayOf(roomId))
             db.delete("hidden_messages", "circle_id = ?", arrayOf(roomId))
+            db.delete("direct_history_resets", "room_id = ?", arrayOf(roomId))
             db.delete("directs", "room_id = ?", arrayOf(roomId))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    /** Hide this device's direct conversation and start a fresh local history when reopened. */
+    fun hideDirectLocal(roomId: String) {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            val reset = ContentValues().apply { put("room_id", roomId); put("reset_at", now) }
+            db.insertWithOnConflict("direct_history_resets", null, reset, SQLiteDatabase.CONFLICT_REPLACE)
+            db.execSQL(
+                "INSERT OR REPLACE INTO hidden_messages(message_id, circle_id) SELECT id, circle_id FROM messages WHERE room_type = 'direct' AND circle_id = ?",
+                arrayOf(roomId)
+            )
+            db.delete("messages", "room_type = 'direct' AND circle_id = ?", arrayOf(roomId))
+            val hidden = ContentValues().apply { put("room_id", roomId); put("hidden_at", now) }
+            db.insertWithOnConflict("hidden_directs", null, hidden, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged("direct", roomId)
+    }
+
+    /** Excludes server history that predates this device's last chat deletion. */
+    fun messagesAfterDirectReset(roomId: String, messages: List<MessageItem>): List<MessageItem> {
+        val resetAt = readableDatabase.rawQuery(
+            "SELECT reset_at FROM direct_history_resets WHERE room_id = ? LIMIT 1", arrayOf(roomId)
+        ).use { if (it.moveToFirst()) it.getLong(0) else return messages }
+        return messages.filter { message ->
+            val insertedAt = runCatching { Instant.parse(message.insertedAt).toEpochMilli() }
+                .recoverCatching { OffsetDateTime.parse(message.insertedAt).toInstant().toEpochMilli() }
+                .getOrDefault(Long.MIN_VALUE)
+            insertedAt > resetAt
+        }
+    }
+
+    fun moveMessageToRoom(messageId: String, roomType: String, roomId: String) {
+        val values = ContentValues().apply { put("room_type", roomType); put("circle_id", roomId) }
+        writableDatabase.update("messages", values, "id = ?", arrayOf(messageId))
+        notifyChanged(roomType, roomId)
+    }
+
+    fun unhideDirectLocal(roomId: String) {
+        writableDatabase.delete("hidden_directs", "room_id = ?", arrayOf(roomId))
+        notifyChanged("direct", roomId)
+    }
+
+    fun isDirectHidden(roomId: String): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM hidden_directs WHERE room_id = ? LIMIT 1",
+            arrayOf(roomId)
+        ).use { return it.moveToFirst() }
     }
 
     /**
@@ -441,6 +633,7 @@ class SyndicLocalStore(private val context: Context) :
             SELECT room_id, peer_id, peer_pin, peer_name, peer_presence,
                    peer_avatar_url, peer_last_seen_at, updated_at
             FROM directs
+            WHERE room_id NOT IN (SELECT room_id FROM hidden_directs)
             ORDER BY updated_at DESC
             """.trimIndent(),
             null
@@ -476,11 +669,13 @@ class SyndicLocalStore(private val context: Context) :
     fun setCirclePinned(circleId: String, pinned: Boolean) {
         val cv = ContentValues().apply { put("is_pinned", if (pinned) 1 else 0) }
         writableDatabase.update("circles", cv, "id = ?", arrayOf(circleId))
+        notifyChanged("circle", circleId)
     }
 
     fun setCircleArchived(circleId: String, archived: Boolean) {
         val cv = ContentValues().apply { put("is_archived", if (archived) 1 else 0) }
         writableDatabase.update("circles", cv, "id = ?", arrayOf(circleId))
+        notifyChanged("circle", circleId)
     }
 
     fun deleteCircleLocal(circleId: String) {
@@ -495,11 +690,65 @@ class SyndicLocalStore(private val context: Context) :
         } finally {
             db.endTransaction()
         }
+        notifyChanged("circle", circleId)
     }
 
     fun deleteMessageLocal(messageId: String) {
-        writableDatabase.delete("messages", "id = ?", arrayOf(messageId))
+        val db = writableDatabase
+        var roomType: String? = null
+        var roomId: String? = null
+        db.rawQuery("SELECT room_type, circle_id FROM messages WHERE id = ?", arrayOf(messageId)).use { c ->
+            if (c.moveToFirst()) { roomType = c.getString(0); roomId = c.getString(1) }
+        }
+        db.delete("messages", "id = ?", arrayOf(messageId))
+        if (roomId != null) notifyChanged(roomType, roomId)
     }
+
+    /** Atomically replaces a local optimistic message with the server's canonical row. */
+    fun replaceOptimisticMessage(optimisticId: String, canonical: MessageItem) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val localPath = getLocalPathForMessage(db, optimisticId)
+            val canonicalDeliveredAt = getDeliveredAtForMessage(db, canonical.id)
+                ?.takeUnless { it == "pending" || it == "sent" }
+            val canonicalReadAt = getReadAtForMessage(db, canonical.id)
+            if (localPath != null || messageExists(db, optimisticId)) {
+                db.delete("messages", "id = ?", arrayOf(optimisticId))
+                val values = ContentValues().apply {
+                    put("id", canonical.id)
+                    put("room_type", canonical.roomType)
+                    put("circle_id", canonical.circleId)
+                    put("sender_id", canonical.senderId)
+                    put("kind", canonical.kind)
+                    put("body", canonical.body)
+                    put("media_url", canonical.mediaUrl)
+                    put("media_key", canonical.mediaKey)
+                    put("mime_type", canonical.mimeType)
+                    put("file_name", canonical.fileName)
+                    put("size_bytes", canonical.sizeBytes)
+                    put("local_path", localPath ?: canonical.localPath)
+                    put("delivered_at", canonical.deliveredAt ?: canonicalDeliveredAt)
+                    put("read_at", canonical.readAt ?: canonicalReadAt)
+                    put("inserted_at", canonical.insertedAt)
+                    put("duration_ms", canonical.durationMs)
+                    put("waveform", canonical.waveform.takeIf { it.isNotEmpty() }?.joinToString(","))
+                    put("iv", canonical.iv)
+                    put("voice_storage_key", canonical.voiceStorageKey)
+                    put("local_paths", JSONArray(canonical.localPaths).toString())
+                }
+                mergePendingMessageAck(db, canonical.id, values)
+                db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged(canonical.roomType, canonical.circleId)
+    }
+
+    private fun messageExists(db: SQLiteDatabase, messageId: String): Boolean =
+        db.rawQuery("SELECT 1 FROM messages WHERE id = ? LIMIT 1", arrayOf(messageId)).use { it.moveToFirst() }
 
     /**
      * Permanently removes a message for this device and records it as hidden so that
@@ -519,6 +768,7 @@ class SyndicLocalStore(private val context: Context) :
         } finally {
             db.endTransaction()
         }
+        notifyChanged(roomIdForMessage(messageId)?.first ?: "direct", circleId)
     }
 
     fun upsertMessages(messages: List<MessageItem>) {
@@ -535,7 +785,8 @@ class SyndicLocalStore(private val context: Context) :
                 // Pertahankan status baca lokal bila server belum menandainya,
                 // agar badge "belum dibaca" tidak muncul kembali setelah re-fetch.
                 val existingReadAt = m.readAt ?: getReadAtForMessage(db, m.id)
-                val existingDeliveredAt = m.deliveredAt ?: getDeliveredAtForMessage(db, m.id)
+                val existingDeliveredAt = m.deliveredAt
+                    ?: getDeliveredAtForMessage(db, m.id)?.takeUnless { it == "pending" || it == "sent" }
                 val cv = ContentValues().apply {
                     put("id", m.id)
                     put("room_type", m.roomType)
@@ -556,13 +807,16 @@ class SyndicLocalStore(private val context: Context) :
                     put("waveform", m.waveform.takeIf { it.isNotEmpty() }?.joinToString(","))
                     put("iv", m.iv)
                     put("voice_storage_key", m.voiceStorageKey)
+                    put("local_paths", JSONArray(m.localPaths).toString())
                 }
+                mergePendingMessageAck(db, m.id, cv)
                 db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        messages.map { it.roomType to it.circleId }.distinct().forEach { (type, id) -> notifyChanged(type, id) }
     }
 
     fun getMessages(roomType: String, circleId: String, limit: Int = 50, offset: Int = 0): List<MessageItem> {
@@ -571,7 +825,7 @@ class SyndicLocalStore(private val context: Context) :
             """
             SELECT id, circle_id, sender_id, kind, body, media_url, media_key, mime_type,
                    file_name, size_bytes, local_path, delivered_at, read_at, inserted_at,
-                   duration_ms, waveform, iv, voice_storage_key
+                   duration_ms, waveform, iv, voice_storage_key, local_paths
             FROM (
                 SELECT * FROM messages
                 WHERE room_type = ? AND circle_id = ?
@@ -601,12 +855,35 @@ class SyndicLocalStore(private val context: Context) :
                         durationMs = cur.getInt(14),
                         waveform = parseWaveform(cur.getString(15)),
                         iv = cur.getString(16),
-                        voiceStorageKey = cur.getString(17)
+                        voiceStorageKey = cur.getString(17),
+                        localPaths = runCatching {
+                            val paths = JSONArray(cur.getString(18).orEmpty())
+                            List(paths.length()) { paths.getString(it) }
+                        }.getOrDefault(emptyList())
                     )
                 )
             }
         }
         return list
+    }
+
+    fun failedOutgoingMessages(senderId: String): List<MessageItem> {
+        val rooms = mutableListOf<Pair<String, String>>()
+        readableDatabase.rawQuery(
+            "SELECT DISTINCT room_type, circle_id FROM messages WHERE sender_id = ? AND delivered_at = 'failed'",
+            arrayOf(senderId)
+        ).use { c -> while (c.moveToNext()) rooms += c.getString(0) to c.getString(1) }
+        return rooms.flatMap { (type, roomId) ->
+            getMessages(type, roomId, limit = 500).filter { it.senderId == senderId && it.deliveredAt == "failed" }
+        }
+    }
+
+    /** Convert interrupted sends from a previous process into durable retry work. */
+    fun recoverInterruptedOutgoing() {
+        writableDatabase.execSQL(
+            "UPDATE messages SET delivered_at = 'failed' WHERE delivered_at = 'pending'"
+        )
+        notifyChanged()
     }
 
     private fun parseWaveform(raw: String?): List<Int> {
@@ -616,7 +893,9 @@ class SyndicLocalStore(private val context: Context) :
 
     fun updateMessageLocalPath(messageId: String, localPath: String) {
         val cv = ContentValues().apply { put("local_path", localPath) }
-        writableDatabase.update("messages", cv, "id = ?", arrayOf(messageId))
+        val db = writableDatabase
+        db.update("messages", cv, "id = ?", arrayOf(messageId))
+        roomIdForMessage(messageId)?.let { notifyChanged(it.first, it.second) }
     }
 
     fun upsertFeed(items: List<FeedItem>) {
@@ -642,6 +921,123 @@ class SyndicLocalStore(private val context: Context) :
         } finally {
             db.endTransaction()
         }
+        if (items.isNotEmpty()) notifyChanged()
+    }
+
+    fun replaceServerFeed(items: List<FeedItem>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("feed_cache", "id NOT LIKE 'local_feed_%'", null)
+            items.forEach { item ->
+                val values = ContentValues().apply {
+                    put("id", item.id)
+                    put("author_id", item.authorId)
+                    put("author_pin", item.authorPin)
+                    put("author_display_name", item.authorDisplayName)
+                    put("author_avatar_url", item.authorAvatarUrl)
+                    put("content", item.content)
+                    put("media_url", item.mediaUrl)
+                    put("published_at", item.publishedAt)
+                    put("likes_count", item.likesCount)
+                    put("liked_by_me", if (item.likedByMe) 1 else 0)
+                }
+                db.insertWithOnConflict("feed_cache", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        notifyChanged()
+    }
+
+    fun cacheContacts(items: List<ContactItem>) {
+        val arr = JSONArray()
+        items.forEach { item ->
+            fun userJson(user: ContactUser) = JSONObject().apply {
+                put("id", user.id)
+                put("pin", user.pin)
+                put("display_name", user.displayName)
+                put("presence", user.presence)
+                put("avatar_url", user.avatarUrl ?: JSONObject.NULL)
+                put("last_seen_at", user.lastSeenAt ?: JSONObject.NULL)
+            }
+            arr.put(JSONObject().apply {
+                put("id", item.id)
+                put("status", item.status)
+                put("accepted_at", item.acceptedAt ?: JSONObject.NULL)
+                put("blocked_by_id", item.blockedById ?: JSONObject.NULL)
+                put("requester", userJson(item.requester))
+                put("recipient", userJson(item.recipient))
+            })
+        }
+        val values = ContentValues().apply {
+            put("id", 1)
+            put("payload", arr.toString())
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("contact_cache", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        notifyChanged()
+    }
+
+    fun getCachedContacts(): List<ContactItem> = runCatching {
+        val payload = readableDatabase.rawQuery(
+            "SELECT payload FROM contact_cache WHERE id = 1 LIMIT 1", null
+        ).use { if (it.moveToFirst()) it.getString(0) else return emptyList() }
+        val arr = JSONArray(payload)
+        List(arr.length()) { index ->
+            val item = arr.getJSONObject(index)
+            fun parseUser(user: JSONObject) = ContactUser(
+                id = user.getString("id"),
+                pin = user.optString("pin", ""),
+                displayName = user.optString("display_name", ""),
+                presence = user.optString("presence", "offline"),
+                avatarUrl = user.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" },
+                lastSeenAt = user.optString("last_seen_at").takeIf { it.isNotBlank() && it != "null" }
+            )
+            ContactItem(
+                id = item.getString("id"),
+                status = item.optString("status", "pending"),
+                acceptedAt = item.optString("accepted_at").takeIf { it.isNotBlank() && it != "null" },
+                blockedById = item.optString("blocked_by_id").takeIf { it.isNotBlank() && it != "null" },
+                requester = parseUser(item.getJSONObject("requester")),
+                recipient = parseUser(item.getJSONObject("recipient"))
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    fun enqueueOperation(type: String, payload: JSONObject, stableId: String? = null): String {
+        val id = stableId ?: "${type}_${java.util.UUID.randomUUID()}"
+        val values = ContentValues().apply {
+            put("id", id)
+            put("operation_type", type)
+            put("payload", payload.toString())
+            put("created_at", System.currentTimeMillis())
+            put("attempts", 0)
+        }
+        writableDatabase.insertWithOnConflict("pending_operations", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        notifyChanged()
+        return id
+    }
+
+    fun pendingOperations(): List<PendingOperation> = buildList {
+        readableDatabase.rawQuery(
+            "SELECT id, operation_type, payload, created_at, attempts FROM pending_operations ORDER BY created_at ASC", null
+        ).use { c ->
+            while (c.moveToNext()) add(PendingOperation(c.getString(0), c.getString(1), c.getString(2), c.getLong(3), c.getInt(4)))
+        }
+    }
+
+    fun completeOperation(id: String, expectedPayload: String? = null) {
+        val db = writableDatabase
+        if (expectedPayload == null) db.delete("pending_operations", "id = ?", arrayOf(id))
+        else db.delete("pending_operations", "id = ? AND payload = ?", arrayOf(id, expectedPayload))
+        notifyChanged()
+    }
+
+    fun incrementOperationAttempts(id: String, expectedPayload: String? = null) {
+        if (expectedPayload == null) writableDatabase.execSQL("UPDATE pending_operations SET attempts = attempts + 1 WHERE id = ?", arrayOf(id))
+        else writableDatabase.execSQL("UPDATE pending_operations SET attempts = attempts + 1 WHERE id = ? AND payload = ?", arrayOf(id, expectedPayload))
     }
 
     fun getFeed(): List<FeedItem> {
@@ -674,14 +1070,43 @@ class SyndicLocalStore(private val context: Context) :
         return list
     }
 
+    fun deleteFeedItem(id: String) {
+        if (id.isNotBlank()) writableDatabase.delete("feed_cache", "id = ?", arrayOf(id))
+        notifyChanged()
+    }
+
+    fun updateFeedLike(id: String, liked: Boolean, likesCount: Int? = null) {
+        val feed = getFeed().firstOrNull { it.id == id } ?: return
+        val values = ContentValues().apply {
+            put("liked_by_me", if (liked) 1 else 0)
+            put("likes_count", (likesCount ?: (feed.likesCount + if (liked) 1 else -1)).coerceAtLeast(0))
+        }
+        writableDatabase.update("feed_cache", values, "id = ?", arrayOf(id))
+        notifyChanged()
+    }
+
     fun cacheFileFromUri(uri: Uri, targetFileName: String): Triple<File, String, String> {
         val cr = context.contentResolver
-        val mimeType = cr.getType(uri) ?: "application/octet-stream"
-        val resolvedName = queryDisplayName(uri) ?: targetFileName
+        val resolvedName = queryDisplayName(uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: targetFileName
+        val extension = resolvedName.substringAfterLast('.', "").lowercase()
+        val inferredMime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+        val mimeType = cr.getType(uri) ?: when (extension) {
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            else -> inferredMime ?: "application/octet-stream"
+        }
         val safeName = "${System.currentTimeMillis()}_${resolvedName.replace(Regex("[^A-Za-z0-9._-]"), "_")}"
         val outFile = File(mediaCacheDir, safeName)
-        val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: error("Cannot read selected file")
-        outFile.writeBytes(rawBytes)
+        runCatching {
+            cr.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        cr.openInputStream(uri)?.use { input ->
+            outFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        } ?: error("Tidak dapat membaca file yang dipilih")
         return Triple(outFile, resolvedName, mimeType)
     }
 
@@ -784,8 +1209,59 @@ class SyndicLocalStore(private val context: Context) :
         deliveredAt?.let { values.put("delivered_at", it) }
         readAt?.let { values.put("read_at", it) }
         if (values.size() > 0) {
-            writableDatabase.update("messages", values, "id = ?", arrayOf(messageId))
+            val db = writableDatabase
+            val updated = db.update("messages", values, "id = ?", arrayOf(messageId))
+            if (updated == 0) {
+                val hidden = db.rawQuery(
+                    "SELECT 1 FROM hidden_messages WHERE message_id = ? LIMIT 1",
+                    arrayOf(messageId)
+                ).use { it.moveToFirst() }
+                if (!hidden) {
+                    var previousDelivered: String? = null
+                    var previousRead: String? = null
+                    db.rawQuery(
+                        "SELECT delivered_at, read_at FROM pending_message_acks WHERE message_id = ?",
+                        arrayOf(messageId)
+                    ).use { c ->
+                        if (c.moveToFirst()) {
+                            previousDelivered = c.getString(0)
+                            previousRead = c.getString(1)
+                        }
+                    }
+                    val staged = ContentValues().apply {
+                        put("message_id", messageId)
+                        put("delivered_at", deliveredAt ?: previousDelivered)
+                        put("read_at", readAt ?: previousRead)
+                        put("updated_at", System.currentTimeMillis())
+                    }
+                    db.insertWithOnConflict("pending_message_acks", null, staged, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+            }
+            roomIdForMessage(messageId)?.let { notifyChanged(it.first, it.second) }
         }
+    }
+
+    /** Merge a realtime ACK which arrived before its canonical message row. */
+    private fun mergePendingMessageAck(db: SQLiteDatabase, messageId: String, values: ContentValues) {
+        var stagedDelivered: String? = null
+        var stagedRead: String? = null
+        db.rawQuery(
+            "SELECT delivered_at, read_at FROM pending_message_acks WHERE message_id = ?",
+            arrayOf(messageId)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                stagedDelivered = c.getString(0)
+                stagedRead = c.getString(1)
+            } else return
+        }
+        if (!stagedDelivered.isNullOrBlank() &&
+            values.getAsString("delivered_at").let { it.isNullOrBlank() || it == "pending" || it == "sent" }) {
+            values.put("delivered_at", stagedDelivered)
+        }
+        if (!stagedRead.isNullOrBlank() && values.getAsString("read_at").isNullOrBlank()) {
+            values.put("read_at", stagedRead)
+        }
+        db.delete("pending_message_acks", "message_id = ?", arrayOf(messageId))
     }
 
     /**
@@ -801,5 +1277,11 @@ class SyndicLocalStore(private val context: Context) :
             "room_type = ? AND circle_id = ? AND sender_id != ? AND read_at IS NULL",
             arrayOf(roomType, circleId, currentUserId)
         )
+        notifyChanged(roomType, circleId)
     }
+
+    private fun roomIdForMessage(messageId: String): Pair<String, String>? =
+        readableDatabase.rawQuery(
+            "SELECT room_type, circle_id FROM messages WHERE id = ? LIMIT 1", arrayOf(messageId)
+        ).use { if (it.moveToFirst()) it.getString(0) to it.getString(1) else null }
 }

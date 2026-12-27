@@ -52,23 +52,31 @@ import androidx.compose.ui.unit.sp
 object SyndicColors {
     val PureWhite = Color(0xFFFFFFFF)
     val PureBlack = Color(0xFF09090B)
-    val Surface = Color(0xFFFAFAFA)
-    val SurfaceElevated = Color(0xFFF4F4F5)
-    val Border = Color(0xFFE4E4E7)
-    val BorderStrong = Color(0xFF18181B)
-    val InkMuted = Color(0xFF52525B)
-    val InkSubtle = Color(0xFFA1A1AA)
+    val Surface = Color(0xFF101D30)
+    val SurfaceElevated = Color(0xFF1B2B40)
+    val Border = Color.Transparent
+    val BorderStrong = Color(0xFF9CB2C9)
+    val InkMuted = Color(0xFF9CB2C9)
+    val InkSubtle = Color(0xFF8197AE)
 
-    /** Latar letterbox untuk layar besar (foldable/tablet). */
-    val Canvas = Color(0xFFEFEFF1)
+    /** Night glass palette shared by chat and the redesigned app surfaces. */
+    val Canvas = Color(0xFF050B16)
+    val Night = Color(0xFF071321)
+    val Glass = Color(0xB51A2B42)
+    val GlassStrong = Color(0xE6101D30)
+    val GlassBorder = Color.Transparent
+    val Ice = Color(0xFFDCEBFA)
+    val MutedIce = Color(0xFF9CB2C9)
+    val Accent = Color(0xFF1688F8)
+    val Teal = Color(0xFF0AB5C4)
 
     // Semantic aliases mapped to white-base luxury monochrome
-    val Obsidian = PureWhite
-    val Carbon = Surface
-    val Graphite = SurfaceElevated
-    val Alabaster = PureBlack
-    val Silver = InkMuted
-    val Ash = InkSubtle
+    val Obsidian = Night
+    val Carbon = GlassStrong
+    val Graphite = Glass
+    val Alabaster = Ice
+    val Silver = MutedIce
+    val Ash = MutedIce
 }
 
 /** Geometri lembut (soft corner) yang dipakai seragam di seluruh app. */
@@ -141,7 +149,7 @@ fun Modifier.syndicSurface(
     .then(if (borderColor != null) Modifier.border(1.dp, borderColor, shape) else Modifier)
 
 @Composable
-fun SyndicDivider(modifier: Modifier = Modifier, color: Color = SyndicColors.Border) {
+fun SyndicDivider(modifier: Modifier = Modifier, color: Color = Color.Transparent) {
     HorizontalDivider(modifier = modifier, thickness = 1.dp, color = color)
 }
 
@@ -150,13 +158,13 @@ fun SyndicSectionHeader(title: String, trailing: String? = null, modifier: Modif
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(SyndicColors.Surface)
+            .background(SyndicColors.GlassStrong)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = title.uppercase(),
-            color = SyndicColors.InkMuted,
+            color = SyndicColors.Ice,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = 1.8.sp,
@@ -165,7 +173,7 @@ fun SyndicSectionHeader(title: String, trailing: String? = null, modifier: Modif
         if (trailing != null) {
             Text(
                 text = trailing.uppercase(),
-                color = SyndicColors.InkSubtle,
+                color = SyndicColors.MutedIce,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 letterSpacing = 1.sp
@@ -184,8 +192,8 @@ fun SyndicButton(
     inverted: Boolean = true,
     leadingIcon: ImageVector? = null
 ) {
-    val container = if (inverted) SyndicColors.PureBlack else SyndicColors.SurfaceElevated
-    val content = if (inverted) SyndicColors.PureWhite else SyndicColors.PureBlack
+    val container = if (inverted) SyndicColors.Accent else SyndicColors.Glass
+    val content = Color.White
     Button(
         onClick = onClick,
         enabled = enabled,
@@ -193,10 +201,10 @@ fun SyndicButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = container,
             contentColor = content,
-            disabledContainerColor = SyndicColors.SurfaceElevated,
-            disabledContentColor = SyndicColors.InkSubtle
+            disabledContainerColor = SyndicColors.Glass,
+            disabledContentColor = SyndicColors.MutedIce
         ),
-        border = if (!inverted) BorderStroke(1.dp, SyndicColors.BorderStrong) else null,
+        border = if (!inverted) BorderStroke(1.dp, SyndicColors.GlassBorder) else null,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         modifier = modifier
     ) {
@@ -230,11 +238,11 @@ fun SyndicOutlinedButton(
         onClick = onClick,
         enabled = enabled,
         shape = SyndicShapes.Button,
-        border = BorderStroke(1.dp, if (enabled) borderColor else SyndicColors.Border),
+        border = BorderStroke(1.dp, if (enabled) SyndicColors.GlassBorder else SyndicColors.GlassBorder.copy(alpha = 0.45f)),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = SyndicColors.PureWhite,
-            contentColor = SyndicColors.PureBlack,
-            disabledContentColor = SyndicColors.InkSubtle
+            containerColor = SyndicColors.Glass,
+            contentColor = SyndicColors.Ice,
+            disabledContentColor = SyndicColors.MutedIce
         ),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         modifier = modifier
@@ -271,7 +279,7 @@ fun SyndicTextField(
     // Satu TextStyle dipakai ulang untuk teks input dan placeholder sehingga metrik
     // (fontSize + lineHeight) identik: tinggi field tidak berubah begitu user mengetik.
     val fieldTextStyle = TextStyle(
-        color = SyndicColors.PureBlack,
+        color = SyndicColors.Ice,
         fontSize = 14.sp,
         lineHeight = 20.sp,
         fontFamily = if (monospace) FontFamily.Monospace else FontFamily.SansSerif
@@ -280,7 +288,7 @@ fun SyndicTextField(
         if (label.isNotEmpty()) {
             Text(
                 text = label.uppercase(),
-                color = SyndicColors.InkMuted,
+                color = SyndicColors.MutedIce,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = 1.5.sp
@@ -290,8 +298,8 @@ fun SyndicTextField(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(SyndicColors.SurfaceElevated, SyndicShapes.Field)
-                .border(1.dp, SyndicColors.Border, SyndicShapes.Field)
+                .background(SyndicColors.Glass, SyndicShapes.Field)
+                .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Field)
                 .padding(horizontal = 14.dp, vertical = 13.dp),
             contentAlignment = Alignment.CenterStart
         ) {
@@ -301,7 +309,7 @@ fun SyndicTextField(
                 singleLine = singleLine,
                 visualTransformation = visualTransformation,
                 keyboardOptions = keyboardOptions,
-                cursorBrush = SolidColor(SyndicColors.PureBlack),
+                cursorBrush = SolidColor(SyndicColors.Ice),
                 textStyle = fieldTextStyle,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -311,7 +319,7 @@ fun SyndicTextField(
                         if (value.isEmpty() && placeholder.isNotEmpty()) {
                             Text(
                                 text = placeholder,
-                                style = fieldTextStyle.copy(color = SyndicColors.InkSubtle)
+                                style = fieldTextStyle.copy(color = SyndicColors.MutedIce)
                             )
                         }
                         innerTextField()

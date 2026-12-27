@@ -23,6 +23,7 @@ defmodule SyndicCoreWeb.Router do
     # Profile & Presence
     get "/profile", ProfileController, :show
     patch "/profile", ProfileController, :update
+    put "/device/fcm-token", DeviceController, :register_fcm_token
 
     # Privacy settings (daftar pengecualian per-kontak)
     put "/privacy/exceptions", PrivacyController, :update_exceptions

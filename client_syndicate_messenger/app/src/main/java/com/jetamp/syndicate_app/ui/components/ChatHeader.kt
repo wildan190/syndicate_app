@@ -6,6 +6,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -201,7 +202,8 @@ fun TypingIndicatorBubble(name: String) {
     ) {
         Box(
             modifier = Modifier
-                .background(SyndicColors.SurfaceElevated, SyndicShapes.Bubble)
+                .background(Color(0xB9223448), SyndicShapes.Bubble)
+                .border(1.dp, Color.White.copy(alpha = 0.14f), SyndicShapes.Bubble)
                 .padding(horizontal = 12.dp, vertical = 7.dp)
         ) {
             Row(
@@ -210,14 +212,14 @@ fun TypingIndicatorBubble(name: String) {
             ) {
                 Text(
                     text = "$name sedang mengetik",
-                    color = SyndicColors.InkMuted,
+                    color = Color(0xFFE5EDF7),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Box(modifier = Modifier.size(5.dp).background(SyndicColors.PureBlack.copy(alpha = dot1Alpha), CircleShape))
-                    Box(modifier = Modifier.size(5.dp).background(SyndicColors.PureBlack.copy(alpha = dot2Alpha), CircleShape))
-                    Box(modifier = Modifier.size(5.dp).background(SyndicColors.PureBlack.copy(alpha = dot3Alpha), CircleShape))
+                    Box(modifier = Modifier.size(5.dp).background(Color.White.copy(alpha = dot1Alpha), CircleShape))
+                    Box(modifier = Modifier.size(5.dp).background(Color.White.copy(alpha = dot2Alpha), CircleShape))
+                    Box(modifier = Modifier.size(5.dp).background(Color.White.copy(alpha = dot3Alpha), CircleShape))
                 }
             }
         }

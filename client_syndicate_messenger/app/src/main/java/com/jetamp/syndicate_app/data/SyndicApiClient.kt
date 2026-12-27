@@ -7,6 +7,7 @@ import android.provider.Settings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -52,6 +53,7 @@ class SyndicApiClient(context: Context) {
         java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val deletedCircleIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal val circleDataLock = Any()
+    internal val syncMutex = Mutex()
 
     internal fun beginDirectCircleDeletion(
         circleId: String,
@@ -66,7 +68,7 @@ class SyndicApiClient(context: Context) {
         synchronized(circleDataLock) {
             deletedCircleIds.add(circleId)
             if (roomType.equals("direct", ignoreCase = true)) {
-                localStore.deleteDirectLocal(circleId)
+                localStore.hideDirectLocal(circleId)
             } else {
                 localStore.deleteCircleLocal(circleId)
             }
@@ -114,7 +116,9 @@ class SyndicApiClient(context: Context) {
     internal fun rememberDirectCircles(directs: List<CircleItem>) {
         synchronized(circleDataLock) {
             val activeDirects = directs.filter {
-                it.kind.equals("direct", ignoreCase = true) && !deletedCircleIds.contains(it.id)
+                it.kind.equals("direct", ignoreCase = true) &&
+                    !deletedCircleIds.contains(it.id) &&
+                    !localStore.isDirectHidden(it.id)
             }
             val currentDirectIds = activeDirects.mapTo(mutableSetOf()) { it.id }
             directCircleCache.entries

@@ -53,7 +53,9 @@ defmodule SyndicCoreWeb.CircleController do
         })
 
       {:error, %Ecto.Changeset{} = changeset} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: ErrorJSON.translate_errors(changeset)})
     end
   end
 
@@ -79,10 +81,14 @@ defmodule SyndicCoreWeb.CircleController do
         conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
 
       {:error, :circle_full} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{error: "circle_max_30_members_reached"})
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "circle_max_30_members_reached"})
 
       {:error, %Ecto.Changeset{} = changeset} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: ErrorJSON.translate_errors(changeset)})
     end
   end
 

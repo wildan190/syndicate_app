@@ -18,17 +18,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetamp.syndicate_app.data.SyndicApiClient
+import com.jetamp.syndicate_app.data.SyndicNotificationTone
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicSectionHeader
@@ -39,6 +46,8 @@ import com.jetamp.syndicate_app.ui.theme.SyndicSectionHeader
  */
 @Composable
 fun SettingsScreen(api: SyndicApiClient, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var notificationTone by remember { mutableStateOf(SyndicNotificationTone.selected(context)) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -85,7 +94,53 @@ fun SettingsScreen(api: SyndicApiClient, onBack: () -> Unit) {
                 SettingsInfoRow(label = "Model Perangkat", value = api.hardwareModel, monospace = false)
                 SyndicDivider()
             }
+            item { SyndicSectionHeader(title = "Nada notifikasi") }
+            item {
+                NotificationToneRow(
+                    title = "BBM",
+                    subtitle = "Nada pesan Syndic",
+                    selected = notificationTone == SyndicNotificationTone.BBM,
+                    onClick = {
+                        notificationTone = SyndicNotificationTone.BBM
+                        SyndicNotificationTone.setSelected(context, notificationTone)
+                    }
+                )
+                SyndicDivider()
+                NotificationToneRow(
+                    title = "Vertu · Semplice",
+                    subtitle = "Pilihan nada kedua",
+                    selected = notificationTone == SyndicNotificationTone.VERTU,
+                    onClick = {
+                        notificationTone = SyndicNotificationTone.VERTU
+                        SyndicNotificationTone.setSelected(context, notificationTone)
+                    }
+                )
+                SyndicDivider()
+            }
         }
+    }
+}
+
+@Composable
+private fun NotificationToneRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SyndicColors.PureWhite)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = SyndicColors.PureBlack, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = SyndicColors.InkSubtle, fontSize = 11.sp)
+        }
+        RadioButton(selected = selected, onClick = onClick)
     }
 }
 

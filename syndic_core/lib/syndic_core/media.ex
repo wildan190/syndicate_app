@@ -77,7 +77,9 @@ defmodule SyndicCore.Media do
   def presign_voice_upload(%{id: user_id}, params \\ %{}) do
     now = DateTime.utc_now()
     ext = voice_extension(Map.get(params, "mime_type"))
-    key = "#{@voice_prefix}/#{now.year}/#{pad2(now.month)}/#{user_id}/#{Ecto.UUID.generate()}#{ext}"
+
+    key =
+      "#{@voice_prefix}/#{now.year}/#{pad2(now.month)}/#{user_id}/#{Ecto.UUID.generate()}#{ext}"
 
     with {:ok, upload_url} <- S3Client.presign_put(key, @upload_expires_seconds) do
       {:ok,
@@ -98,7 +100,12 @@ defmodule SyndicCore.Media do
   def presign_download(%{id: _user_id} = user, storage_key) when is_binary(storage_key) do
     if can_access?(user, storage_key) do
       with {:ok, download_url} <- S3Client.presign_get(storage_key, @download_expires_seconds) do
-        {:ok, %{storage_key: storage_key, download_url: download_url, expires_in: @download_expires_seconds}}
+        {:ok,
+         %{
+           storage_key: storage_key,
+           download_url: download_url,
+           expires_in: @download_expires_seconds
+         }}
       end
     else
       {:error, :forbidden}
@@ -109,7 +116,9 @@ defmodule SyndicCore.Media do
 
   @doc "Menghapus blob voice note dari object storage. Idempoten."
   def delete_voice_blob(nil), do: :ok
-  def delete_voice_blob(storage_key) when is_binary(storage_key), do: S3Client.delete_object(storage_key)
+
+  def delete_voice_blob(storage_key) when is_binary(storage_key),
+    do: S3Client.delete_object(storage_key)
 
   # ---------------------------------------------------------------------------
 
@@ -123,7 +132,9 @@ defmodule SyndicCore.Media do
       |> Repo.one()
 
     case message do
-      nil -> false
+      nil ->
+        false
+
       %{room_type: room_type, room_id: room_id} ->
         SyndicCore.Rooms.member_of?(room_type, room_id, user_id)
     end
@@ -131,9 +142,15 @@ defmodule SyndicCore.Media do
 
   defp voice_extension(mime) when is_binary(mime) do
     cond do
-      String.contains?(mime, "ogg") -> ".ogg"
-      String.contains?(mime, "mp4") or String.contains?(mime, "m4a") or String.contains?(mime, "aac") -> ".m4a"
-      true -> ".enc"
+      String.contains?(mime, "ogg") ->
+        ".ogg"
+
+      String.contains?(mime, "mp4") or String.contains?(mime, "m4a") or
+          String.contains?(mime, "aac") ->
+        ".m4a"
+
+      true ->
+        ".enc"
     end
   end
 

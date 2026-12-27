@@ -36,7 +36,9 @@ defmodule SyndicCoreWeb.FeedController do
         })
 
       {:error, %Ecto.Changeset{} = changeset} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{errors: ErrorJSON.translate_errors(changeset)})
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: ErrorJSON.translate_errors(changeset)})
     end
   end
 end

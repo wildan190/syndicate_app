@@ -36,7 +36,8 @@ data class ContactItem(
     val status: String,
     val acceptedAt: String?,
     val requester: ContactUser,
-    val recipient: ContactUser
+    val recipient: ContactUser,
+    val blockedById: String? = null
 )
 
 /**
@@ -160,7 +161,8 @@ data class MessageItem(
     /** IV/nonce AES-GCM (Base64, 12 byte) untuk dekripsi voice note. */
     val iv: String? = null,
     /** Object key blob terenkripsi di object storage. */
-    val voiceStorageKey: String? = null
+    val voiceStorageKey: String? = null,
+    val localPaths: List<String> = emptyList()
 )
 
 /** Format durasi mm:ss untuk label voice note. */
@@ -226,4 +228,12 @@ data class FeedItem(
     val publishedAt: String,
     val likesCount: Int = 0,
     val likedByMe: Boolean = false
+)
+
+data class PendingOperation(
+    val id: String,
+    val type: String,
+    val payload: String,
+    val createdAt: Long,
+    val attempts: Int
 )

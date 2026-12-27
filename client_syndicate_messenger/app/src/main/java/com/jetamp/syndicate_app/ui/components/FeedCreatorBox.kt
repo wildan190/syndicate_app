@@ -41,11 +41,11 @@ fun FeedCreatorBox(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp)
-            .shadow(3.dp, SyndicShapes.Card)
+            .padding(horizontal = 16.dp, vertical = 2.dp)
+            .shadow(12.dp, SyndicShapes.Card)
             .clip(SyndicShapes.Card)
-            .background(SyndicColors.PureWhite)
-            .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
+            .background(SyndicColors.GlassStrong)
+            .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Card)
             .padding(16.dp)
     ) {
         SyndicTextField(
@@ -79,8 +79,8 @@ fun FeedCreatorBox(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(SyndicShapes.Card)
-                    .background(SyndicColors.PureWhite)
-                    .border(1.dp, SyndicColors.Border, SyndicShapes.Card)
+                    .background(SyndicColors.Glass)
+                    .border(1.dp, SyndicColors.GlassBorder, SyndicShapes.Card)
             ) {
                 Text(
                     text = "MENTION KONTAK (@):",
@@ -112,7 +112,7 @@ fun FeedCreatorBox(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "@${peer.displayName}",
-                            color = SyndicColors.PureBlack,
+                            color = SyndicColors.Ice,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
                         )
