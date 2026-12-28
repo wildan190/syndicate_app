@@ -71,7 +71,7 @@ class SyndicFirebaseMessagingService : FirebaseMessagingService() {
             runCatching {
                 val clear = SyndicCrypt.decryptE2EE(encryptedText, roomId)
                 if (clear.startsWith("E2EE:")) fallbackBody
-                else if (clear.startsWith("[Balas ke:")) clear.substringAfter("]\n", fallbackBody)
+                else if (clear.startsWith("[Balas ke:")) clear.substringAfterLast("]\n", fallbackBody)
                 else clear
             }.getOrDefault(fallbackBody).take(300).let { text ->
                 if (text.length == 300) "$text…" else text
@@ -142,6 +142,7 @@ private object RoomMessageSync {
                         val api = SyndicApiClient(appContext)
                         if (roomType == "direct") {
                             api.listCircles()
+                            api.restoreDirectAfterIncomingMessage(roomId)
                             api.localStore.unhideDirectLocal(roomId)
                         }
                         api.listMessages(roomType, roomId)
@@ -165,6 +166,22 @@ private data class NotificationMessageRecord(
 )
 
 private val notificationHistoryLock = Any()
+
+/** Save inline replies for the next notification refresh without re-layouting SystemUI now. */
+internal fun recordQuickReplyNotificationHistory(
+    context: Context,
+    roomType: String,
+    roomId: String,
+    messageBody: String
+) {
+    appendNotificationHistory(
+        context = context,
+        key = "conversation:syndic_${roomType}_$roomId",
+        messageId = "quick_reply_${System.currentTimeMillis()}",
+        sender = "Anda",
+        body = messageBody
+    )
+}
 
 private fun appendNotificationHistory(
     context: Context,
@@ -304,6 +321,7 @@ private fun postMessageNotificationLocked(
             data = Uri.parse("syndic://chat/$roomType/$roomId")
             putExtra("room_type", roomType)
             putExtra("room_id", roomId)
+            putExtra("notification_room_title", title)
         }
         val pendingIntent = PendingIntent.getActivity(
             context, 0, intent,

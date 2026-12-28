@@ -494,17 +494,20 @@ class SyndicLocalStore(private val context: Context) :
      * yang tidak lagi ada di server. Peer disimpan per room; bila payload server
      * tidak menyertakan peer, baris lama dipertahankan.
      */
-    fun syncDirects(directs: List<CircleItem>) {
+    fun syncDirects(directs: List<CircleItem>, snapshotStartedAt: Long = System.currentTimeMillis()) {
         val db = writableDatabase
         val now = System.currentTimeMillis()
         val keepIds = directs.map { it.id }.toSet()
         db.beginTransaction()
         try {
             val stale = mutableListOf<String>()
-            db.rawQuery("SELECT DISTINCT room_id FROM directs", null).use { c ->
+            db.rawQuery("SELECT room_id, MAX(updated_at) FROM directs GROUP BY room_id", null).use { c ->
                 while (c.moveToNext()) {
                     val id = c.getString(0)
-                    if (id !in keepIds) stale.add(id)
+                    val locallyUpdatedAt = c.getLong(1)
+                    // A list response started before a local room/message write
+                    // must not delete that newer SQLite state when it returns late.
+                    if (id !in keepIds && locallyUpdatedAt < snapshotStartedAt) stale.add(id)
                 }
             }
             stale.forEach { id ->
@@ -739,6 +742,10 @@ class SyndicLocalStore(private val context: Context) :
                 }
                 mergePendingMessageAck(db, canonical.id, values)
                 db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                if (canonical.roomType == "direct") {
+                    val activity = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
+                    db.update("directs", activity, "room_id = ?", arrayOf(canonical.circleId))
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -781,6 +788,7 @@ class SyndicLocalStore(private val context: Context) :
             }
             messages.forEach { m ->
                 if (m.id in hidden) return@forEach
+                val isNewMessage = !messageExists(db, m.id)
                 val existingLocalPath = getLocalPathForMessage(db, m.id) ?: m.localPath
                 // Pertahankan status baca lokal bila server belum menandainya,
                 // agar badge "belum dibaca" tidak muncul kembali setelah re-fetch.
@@ -811,6 +819,10 @@ class SyndicLocalStore(private val context: Context) :
                 }
                 mergePendingMessageAck(db, m.id, cv)
                 db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                if (isNewMessage && m.roomType == "direct") {
+                    val activity = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
+                    db.update("directs", activity, "room_id = ?", arrayOf(m.circleId))
+                }
             }
             db.setTransactionSuccessful()
         } finally {

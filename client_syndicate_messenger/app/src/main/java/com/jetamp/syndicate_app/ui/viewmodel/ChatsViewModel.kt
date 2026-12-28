@@ -3,6 +3,9 @@ package com.jetamp.syndicate_app.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.withContext
 import com.jetamp.syndicate_app.data.CircleItem
 import com.jetamp.syndicate_app.data.ContactItem
 import com.jetamp.syndicate_app.data.ContactUser
@@ -21,6 +24,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.debounce
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ChatFilter {
     ALL, DIRECT, GROUP, UNREAD
@@ -41,15 +46,19 @@ data class ChatsUiState(
     val isLoading: Boolean = false
 )
 
+@OptIn(FlowPreview::class)
 class ChatsViewModel(
     private val api: SyndicApiClient,
     private val currentUserId: String
 ) : ViewModel() {
 
-    private val deletedCircleIds = mutableSetOf<String>()
+    // Concurrent because local-store changes are collected while delete/create
+    // completions can update the list from other coroutines.
+    private val deletedCircleIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val localSnapshotGeneration = AtomicLong(0L)
 
     private val _uiState = MutableStateFlow(ChatsUiState(
-        circles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds },
+        circles = visibleRooms(),
         contacts = api.localStore.getCachedContacts().filter { it.status == "accepted" }
     ))
     val uiState: StateFlow<ChatsUiState> = _uiState.asStateFlow()
@@ -57,42 +66,66 @@ class ChatsViewModel(
     init {
         loadLocalAndRefresh()
         viewModelScope.launch {
-            api.localStore.changes.collect {
+            api.localStore.changes.debounce(35).collect {
                 loadLocalAndRefresh()
             }
         }
     }
 
     fun loadLocalAndRefresh() {
-        val localCircles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds }
-        val cachedContacts = api.localStore.getCachedContacts().filter { it.status == "accepted" }
-        val lastMsgMap = mutableMapOf<String, MessageItem>()
-        val unreadMap = mutableMapOf<String, Boolean>()
-        val peerMap = mutableMapOf<String, ContactUser>()
+        val generation = localSnapshotGeneration.incrementAndGet()
+        // Deleting a direct chat is device-local. The server may return the same
+        // direct entity when the user opens that contact again. Once SQLite has
+        // an unhidden direct row again, that is an explicit recreation and must
+        // clear this ViewModel's old list tombstone too (otherwise it stays
+        // missing until the app process is restarted).
+        visibleRooms()
+        val excludedIds = deletedCircleIds.toSet()
+        viewModelScope.launch {
+            val snapshot = withContext(Dispatchers.IO) {
+                val localCircles = api.localStore.getRooms(currentUserId).filter { it.id !in excludedIds }
+                val cachedContacts = api.localStore.getCachedContacts().filter { it.status == "accepted" }
+                val lastMsgMap = mutableMapOf<String, MessageItem>()
+                val unreadMap = mutableMapOf<String, Boolean>()
+                val peerMap = mutableMapOf<String, ContactUser>()
 
-        localCircles.forEach { circle ->
-            val rawMessages = api.localStore.getMessages(circle.roomType(), circle.id)
-            val messages = rawMessages.map { msg -> msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circle.id)) }
-            resolveDirectPeerUser(
-                circle = circle,
-                currentUserId = currentUserId,
-                contacts = cachedContacts,
-                messages = rawMessages
-            )?.let { peerMap[circle.id] = it }
-            messages.lastOrNull()?.let { lastMsgMap[circle.id] = it }
-            unreadMap[circle.id] = messages.any { it.senderId != currentUserId && it.readAt == null }
-        }
-        _uiState.update {
-            it.copy(
-                circles = localCircles,
-                contacts = cachedContacts,
-                lastMessageMap = lastMsgMap,
-                unreadMap = unreadMap,
-                peerMap = peerMap,
-                isLoading = false
-            )
+                localCircles.forEach { circle ->
+                    val rawMessages = api.localStore.getMessages(circle.roomType(), circle.id)
+                    val messages = rawMessages.map { msg ->
+                        msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circle.id))
+                    }
+                    resolveDirectPeerUser(
+                        circle = circle,
+                        currentUserId = currentUserId,
+                        contacts = cachedContacts,
+                        messages = rawMessages
+                    )?.let { peerMap[circle.id] = it }
+                    messages.lastOrNull()?.let { lastMsgMap[circle.id] = it }
+                    unreadMap[circle.id] = messages.any { it.senderId != currentUserId && it.readAt == null }
+                }
+                LocalChatsSnapshot(localCircles, cachedContacts, peerMap, lastMsgMap, unreadMap)
+            }
+            if (generation != localSnapshotGeneration.get()) return@launch
+            _uiState.update {
+                it.copy(
+                    circles = snapshot.circles,
+                    contacts = snapshot.contacts,
+                    lastMessageMap = snapshot.lastMessageMap,
+                    unreadMap = snapshot.unreadMap,
+                    peerMap = snapshot.peerMap,
+                    isLoading = false
+                )
+            }
         }
     }
+
+    private data class LocalChatsSnapshot(
+        val circles: List<CircleItem>,
+        val contacts: List<ContactItem>,
+        val peerMap: Map<String, ContactUser>,
+        val lastMessageMap: Map<String, MessageItem>,
+        val unreadMap: Map<String, Boolean>
+    )
 
     fun refresh() {
         viewModelScope.launch {
@@ -106,7 +139,7 @@ class ChatsViewModel(
             val unreadMap = mutableMapOf<String, Boolean>()
 
             api.listCircles().onSuccess { _ ->
-                val updatedCircles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds }
+                val updatedCircles = visibleRooms()
                 updatedCircles.forEach { circle ->
                     val rawMessages = api.localStore.getMessages(circle.roomType(), circle.id)
                     resolveDirectPeerUser(
@@ -133,7 +166,7 @@ class ChatsViewModel(
                     )
                 }
             }.onFailure { err ->
-                val fallbackCircles = api.localStore.getRooms(currentUserId).filter { it.id !in deletedCircleIds }
+                val fallbackCircles = visibleRooms()
                 _uiState.update { it.copy(circles = fallbackCircles, error = err.message, isLoading = false) }
             }
         }
@@ -177,14 +210,14 @@ class ChatsViewModel(
         val circle = _uiState.value.circles.find { it.id == circleId } ?: return
         if (!circle.kind.equals("group", ignoreCase = true)) return // pin hanya untuk circle (grup)
         api.localStore.setCirclePinned(circleId, !circle.isPinned)
-        _uiState.update { it.copy(circles = api.localStore.getRooms(currentUserId).filter { c -> c.id !in deletedCircleIds }) }
+        _uiState.update { it.copy(circles = visibleRooms()) }
     }
 
     fun toggleArchive(circleId: String) {
         val circle = _uiState.value.circles.find { it.id == circleId } ?: return
         if (!circle.kind.equals("group", ignoreCase = true)) return // arsip hanya untuk circle (grup)
         api.localStore.setCircleArchived(circleId, !circle.isArchived)
-        _uiState.update { it.copy(circles = api.localStore.getRooms(currentUserId).filter { c -> c.id !in deletedCircleIds }) }
+        _uiState.update { it.copy(circles = visibleRooms()) }
     }
 
     fun deleteCircle(circleId: String) {
@@ -211,6 +244,16 @@ class ChatsViewModel(
                 api.deleteCircle(circleId, pendingPeerDeletes, roomType)
             }
         }
+    }
+
+    private fun visibleRooms(): List<CircleItem> {
+        val rooms = api.localStore.getRooms(currentUserId)
+        val visibleDirectIds = rooms.asSequence()
+            .filter { it.kind.equals("direct", ignoreCase = true) }
+            .map { it.id }
+            .toSet()
+        deletedCircleIds.removeAll(visibleDirectIds)
+        return rooms.filter { it.id !in deletedCircleIds }
     }
 }
 

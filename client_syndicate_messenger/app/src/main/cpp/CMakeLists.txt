@@ -26,6 +26,7 @@ add_library(
     SHARED
     syndic_security.cpp
     camera_image_optimizer.cpp
+    camera_color_science.cpp
     HardwareProfiler.cpp
 )
 

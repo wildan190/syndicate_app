@@ -105,7 +105,7 @@ fun FeedShareDialog(
                                 .fillMaxWidth()
                                 .clickable {
                                     scope.launch {
-                                        api.ensureDirectCircle(peer.id)
+                                        api.ensureDirectCircle(peer.id, fallbackPeer = peer)
                                             .onSuccess { circle ->
                                                 val sharedText =
                                                     "Dibagikan dari ${post.authorDisplayName} (${post.authorPin}):\n\"${post.content}\""

@@ -9,9 +9,17 @@ defmodule SyndicCore.Feed do
   alias SyndicCore.Accounts.User
   alias SyndicCore.Events.{Outbox, Types}
   alias SyndicCore.Feed.{Like, Post, Projection}
+  alias SyndicCore.Pin
 
   def publish_post(%User{} = author, attrs) do
-    post_attrs = Map.put(attrs, "author_id", author.id)
+    accepted_ids = MapSet.new([author.id | Pin.accepted_contact_ids(author.id)])
+    mentions = accepted_mentions(get(attrs, "mentions", []), accepted_ids)
+
+    post_attrs =
+      attrs
+      |> Map.put("author_id", author.id)
+      |> Map.put("mentions", mentions)
+      |> Map.put("content", normalize_text(get(attrs, "content", "")))
 
     result =
       Multi.new()
@@ -29,6 +37,9 @@ defmodule SyndicCore.Feed do
             author_display_name: author.display_name,
             content: post.content,
             media_url: post.media_url,
+            media_type: post.media_type,
+            location: post.location,
+            mentions: post.mentions,
             published_at: post.inserted_at
           }
         }
@@ -94,6 +105,9 @@ defmodule SyndicCore.Feed do
         author_avatar_url: Map.get(author_avatars, item.author_id),
         content: item.content,
         media_url: item.media_url,
+        media_type: item.media_type,
+        location: item.location,
+        mentions: item.mentions,
         published_at: item.published_at,
         likes_count: Map.get(like_counts, item.post_id, 0),
         liked_by_me: MapSet.member?(liked_by_me, item.post_id)
@@ -125,5 +139,35 @@ defmodule SyndicCore.Feed do
   defp count_likes(post_id) do
     from(l in Like, where: l.post_id == ^post_id, select: count(l.id))
     |> Repo.one() || 0
+  end
+
+  defp accepted_mentions(ids, accepted_ids) when is_list(ids) do
+    ids
+    |> Enum.filter(&(is_binary(&1) and MapSet.member?(accepted_ids, &1)))
+    |> Enum.uniq()
+  end
+
+  defp accepted_mentions(_, _), do: []
+
+  defp normalize_text(text) when is_binary(text),
+    do: text |> String.trim() |> String.slice(0, 250)
+
+  defp normalize_text(_), do: ""
+
+  defp get(map, key, default) when is_map(map) do
+    case Map.fetch(map, key) do
+      {:ok, value} ->
+        value
+
+      :error ->
+        map
+        |> Enum.find_value(default, fn
+          {atom_key, value} when is_atom(atom_key) ->
+            if Atom.to_string(atom_key) == key, do: value
+
+          _ ->
+            nil
+        end)
+    end
   end
 end

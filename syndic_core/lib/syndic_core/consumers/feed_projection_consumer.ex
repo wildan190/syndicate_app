@@ -53,6 +53,9 @@ defmodule SyndicCore.Consumers.FeedProjectionConsumer do
           author_display_name: payload[:author_display_name] || payload["author_display_name"],
           content: payload[:content] || payload["content"],
           media_url: payload[:media_url] || payload["media_url"],
+          media_type: payload[:media_type] || payload["media_type"],
+          location: payload[:location] || payload["location"],
+          mentions: payload[:mentions] || payload["mentions"] || [],
           published_at: published_at,
           inserted_at: now,
           updated_at: now

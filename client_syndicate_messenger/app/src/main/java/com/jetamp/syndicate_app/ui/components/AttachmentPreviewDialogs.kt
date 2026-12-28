@@ -1,6 +1,8 @@
 package com.jetamp.syndicate_app.ui.components
 
 import android.graphics.Bitmap
+import android.content.Intent
+import android.webkit.CookieManager
 import android.util.Size
 import android.net.Uri
 import android.webkit.WebResourceRequest
@@ -44,6 +46,14 @@ import androidx.pdf.SandboxedPdfLoader
 @Composable
 internal fun SandboxedWebPreviewDialog(url: String, onDismiss: () -> Unit) {
     var webView by remember { mutableStateOf<WebView?>(null) }
+    var pageLoading by remember(url) { mutableStateOf(true) }
+    var pageError by remember(url) { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    fun openInBrowser() {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure { pageError = "Tidak ada browser yang bisa membuka tautan ini." }
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
@@ -64,8 +74,8 @@ internal fun SandboxedWebPreviewDialog(url: String, onDismiss: () -> Unit) {
                     imageVector = if (webView?.canGoBack() == true) Icons.AutoMirrored.Filled.ArrowBack else Icons.Default.OpenInBrowser,
                     contentDescription = "Kembali",
                     tint = SyndicColors.Ice,
-                    modifier = Modifier.size(21.dp).clip(CircleShape).clickableIf(webView?.canGoBack() == true) {
-                        webView?.goBack()
+                    modifier = Modifier.size(21.dp).clip(CircleShape).clickableIf(true) {
+                        if (webView?.canGoBack() == true) webView?.goBack() else openInBrowser()
                     }
                 )
                 Text(
@@ -87,7 +97,10 @@ internal fun SandboxedWebPreviewDialog(url: String, onDismiss: () -> Unit) {
                 factory = { context ->
                     WebView(context).apply {
                         settings.apply {
-                            javaScriptEnabled = false
+                            // Renderer is isolated by Android WebView; allow page
+                            // scripts so modern pages can render, while storage,
+                            // file/content access, popups, and mixed content stay off.
+                            javaScriptEnabled = true
                             javaScriptCanOpenWindowsAutomatically = false
                             setSupportMultipleWindows(false)
                             domStorageEnabled = false
@@ -97,7 +110,29 @@ internal fun SandboxedWebPreviewDialog(url: String, onDismiss: () -> Unit) {
                             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             if (android.os.Build.VERSION.SDK_INT >= 26) safeBrowsingEnabled = true
                         }
+                        CookieManager.getInstance().setAcceptCookie(false)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                         webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                                pageLoading = true
+                                pageError = null
+                            }
+
+                            override fun onPageFinished(view: WebView, url: String?) {
+                                pageLoading = false
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView,
+                                request: WebResourceRequest,
+                                error: android.webkit.WebResourceError
+                            ) {
+                                if (request.isForMainFrame) {
+                                    pageLoading = false
+                                    pageError = "Pratinjau tidak dapat dimuat. Buka tautan di browser."
+                                }
+                            }
+
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                                 request.url.scheme !in setOf("http", "https")
 
@@ -115,6 +150,26 @@ internal fun SandboxedWebPreviewDialog(url: String, onDismiss: () -> Unit) {
                     }.also { webView = it }
                 }
             )
+            if (pageLoading || pageError != null) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    if (pageLoading) CircularProgressIndicator(color = SyndicColors.Ice)
+                    pageError?.let { error ->
+                        Text(error, color = SyndicColors.Ice, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "Buka di browser",
+                            color = SyndicColors.Ice,
+                            modifier = Modifier.clip(CircleShape)
+                                .background(Color(0xFF087FE5)).clickableIf(true, ::openInBrowser)
+                                .padding(horizontal = 18.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
         }
     }
     DisposableEffect(webView) {

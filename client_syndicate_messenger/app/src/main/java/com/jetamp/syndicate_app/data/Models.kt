@@ -230,6 +230,35 @@ data class FeedItem(
     val likedByMe: Boolean = false
 )
 
+@Immutable
+data class StoryUser(
+    val id: String,
+    val pin: String,
+    val displayName: String,
+    val avatarUrl: String?
+)
+
+@Immutable
+data class StoryItem(
+    val id: String,
+    val content: String,
+    val mediaUrl: String?,
+    val mediaType: String?,
+    val publishedAt: String,
+    val expiresAt: String,
+    val viewedByMe: Boolean,
+    val viewsCount: Int
+)
+
+@Immutable
+data class StoryGroup(
+    val author: StoryUser,
+    val stories: List<StoryItem>,
+    val unseenCount: Int,
+    val latestAt: String,
+    val isMe: Boolean
+)
+
 data class PendingOperation(
     val id: String,
     val type: String,

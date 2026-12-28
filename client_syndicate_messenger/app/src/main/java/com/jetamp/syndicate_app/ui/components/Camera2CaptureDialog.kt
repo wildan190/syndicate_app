@@ -4,22 +4,33 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.MeteringRectangle
+import android.media.MediaActionSound
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
+import android.util.Range
+import android.util.Rational
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -29,6 +40,7 @@ import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -39,9 +51,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -51,9 +68,11 @@ import com.jetamp.syndicate_app.data.HardwareProfiler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 @Composable
 fun Camera2CaptureDialog(
@@ -61,11 +80,27 @@ fun Camera2CaptureDialog(
     onCaptured: (File) -> Unit
 ) {
     val context = LocalContext.current
+    val cameraUiView = LocalView.current
     val previewRef = remember { mutableStateOf<Camera2PreviewView?>(null) }
+    val shutterSound = remember { MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) } }
     var flashEnabled by remember { mutableStateOf(false) }
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var focusPulse by remember { mutableStateOf(0) }
+    var exposureLabel by remember { mutableStateOf("0.0 EV") }
+
+    LaunchedEffect(focusPulse) {
+        if (focusPulse > 0) {
+            kotlinx.coroutines.delay(1_250)
+            focusPoint = null
+        }
+    }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) { HardwareProfiler.logOnce() }
+    }
+
+    DisposableEffect(shutterSound) {
+        onDispose { shutterSound.release() }
     }
 
     Dialog(
@@ -88,7 +123,70 @@ fun Camera2CaptureDialog(
                         .width(previewWidth)
                         .height(previewWidth / 0.75f)
                 )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .width(previewWidth)
+                        .height(previewWidth / 0.75f)
+                        .pointerInput(previewRef.value) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val start = down.position
+                                focusPoint = start
+                                focusPulse += 1
+                                previewRef.value?.focusAt(start.x, start.y)
+                                var previousStep = 0
+                                val stepPixels = 48.dp.toPx()
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) break
+                                    val step = (-(change.position.y - start.y) / stepPixels).roundToInt()
+                                    if (step != previousStep) {
+                                        previewRef.value?.adjustExposureCompensation(step - previousStep) { ev ->
+                                            exposureLabel = String.format(Locale.US, "%+.1f EV", ev)
+                                            focusPoint = change.position
+                                            focusPulse += 1
+                                        }
+                                        previousStep = step
+                                    }
+                                    change.consume()
+                                }
+                            }
+                        }
+                ) {
+                    focusPoint?.let { point ->
+                        Box(
+                            modifier = Modifier
+                                .offset {
+                                    IntOffset(
+                                        point.x.roundToInt() - (64.dp.toPx() / 2f).roundToInt(),
+                                        point.y.roundToInt() - (64.dp.toPx() / 2f).roundToInt()
+                                    )
+                                }
+                                .size(64.dp)
+                                .border(1.5.dp, Color(0xFFFFD66B), CircleShape)
+                        )
+                        Text(
+                            text = exposureLabel,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset {
+                                    IntOffset(
+                                        point.x.roundToInt() - (31.dp.toPx()).roundToInt(),
+                                        point.y.roundToInt() - (88.dp.toPx()).roundToInt()
+                                    )
+                                }
+                                .clip(CircleShape)
+                                .background(Color(0xB51A2635))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
+
             DisposableEffect(Unit) {
                 Log.i("SyndicCamera2", "Camera dialog composition attached")
                 onDispose {
@@ -130,6 +228,8 @@ fun Camera2CaptureDialog(
                     .clip(CircleShape)
                     .background(Color(0xFF0C1726))
                     .clickable {
+                        cameraUiView.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
                         previewRef.value?.capture { file ->
                             onCaptured(file)
                             onDismiss()
@@ -178,15 +278,25 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
     private val cameraHandler = Handler(cameraThread.looper)
     private val mainHandler = Handler(context.mainLooper)
     private val captureInFlight = AtomicBoolean(false)
+
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var previewSize: android.util.Size? = null
-    private var facing = CameraCharacteristics.LENS_FACING_BACK
+
+    @Volatile private var facing = CameraCharacteristics.LENS_FACING_BACK
     private var cameraId: String? = null
-    private var sensorOrientation = 0
+    @Volatile private var sensorOrientation = 0
     private var hasFlash = false
+    private var activeArray: Rect? = null
+    private var maxAfRegions = 0
+
+    @Volatile private var exposureRange: Range<Int>? = null
+    @Volatile private var exposureStep = Rational(1, 3)
+    @Volatile private var currentExposureCompensation = 0
+    @Volatile private var focusMeteringRegion: MeteringRectangle? = null
+
     private var released = false
     private var surfaceReady = false
     private var openingCamera = false
@@ -200,6 +310,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
         surfaceReady = true
+        updatePreviewTransform()
         cameraHandler.post { openCamera() }
     }
 
@@ -210,7 +321,9 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
         Log.w(TAG, "Preview surface destroyed released=$released")
         surfaceReady = false
-        if (!released) cameraHandler.post { closeCamera() }
+        if (!released) {
+            cameraHandler.post { closeCamera() }
+        }
         return true
     }
 
@@ -225,8 +338,101 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
                 CameraCharacteristics.LENS_FACING_BACK
             }
             restartRequested = cameraDevice != null || openingCamera
+            currentExposureCompensation = 0
+            focusMeteringRegion = null
             closeCamera()
             if (!restartRequested) openCamera()
+        }
+    }
+
+    fun focusAt(viewX: Float, viewY: Float) {
+        cameraHandler.post {
+            val device = cameraDevice ?: return@post
+            val session = captureSession ?: return@post
+            val array = activeArray ?: return@post
+            val surface = previewSurface ?: return@post
+            if (maxAfRegions <= 0 || width <= 0 || height <= 0) return@post
+
+            var nx = (viewX / width).coerceIn(0f, 1f)
+            val ny = (viewY / height).coerceIn(0f, 1f)
+            // Preview kamera depan tampil seperti cermin
+            if (facing == CameraCharacteristics.LENS_FACING_FRONT) nx = 1f - nx
+
+            val sensorPoint = when (previewRotationDegrees()) {
+                90 -> ny to (1f - nx)
+                180 -> (1f - nx) to (1f - ny)
+                270 -> (1f - ny) to nx
+                else -> nx to ny
+            }
+            val centerX = array.left + (sensorPoint.first * array.width()).roundToInt()
+            val centerY = array.top + (sensorPoint.second * array.height()).roundToInt()
+            val regionWidth = (array.width() * 0.12f).roundToInt().coerceAtLeast(1)
+            val regionHeight = (array.height() * 0.12f).roundToInt().coerceAtLeast(1)
+            val left = (centerX - regionWidth / 2).coerceIn(array.left, array.right - regionWidth)
+            val top = (centerY - regionHeight / 2).coerceIn(array.top, array.bottom - regionHeight)
+            val region = MeteringRectangle(left, top, regionWidth, regionHeight, MeteringRectangle.METERING_WEIGHT_MAX)
+            focusMeteringRegion = region
+
+            runCatching {
+                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentExposureCompensation)
+                }.build()
+                session.capture(request, null, cameraHandler)
+
+                cameraHandler.postDelayed({
+                    if (captureSession === session && cameraDevice === device) {
+                        runCatching {
+                            val repeating = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(surface)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentExposureCompensation)
+                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                            }.build()
+                            session.setRepeatingRequest(repeating, null, cameraHandler)
+                        }
+                    }
+                }, 180)
+            }.onFailure { Log.w(TAG, "Tap-to-focus request failed", it) }
+        }
+    }
+
+    fun adjustExposureCompensation(deltaSteps: Int, onChanged: (Float) -> Unit) {
+        cameraHandler.post {
+            val device = cameraDevice ?: return@post
+            val session = captureSession ?: return@post
+            val surface = previewSurface ?: return@post
+            val range = exposureRange ?: return@post
+            val target = (currentExposureCompensation + deltaSteps).coerceIn(range.lower, range.upper)
+            currentExposureCompensation = target
+            val region = focusMeteringRegion
+            runCatching {
+                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, target)
+                    region?.let {
+                        set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it))
+                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it))
+                    }
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                }.build()
+                session.setRepeatingRequest(request, null, cameraHandler)
+                val ev = target * exposureStep.numerator.toFloat() / exposureStep.denominator.toFloat()
+                mainHandler.post { onChanged(ev) }
+            }.onFailure { Log.w(TAG, "Exposure adjustment failed", it) }
         }
     }
 
@@ -262,6 +468,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
                 set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentExposureCompensation)
                 set(
                     CaptureRequest.CONTROL_AE_MODE,
                     if (flashEnabled && hasFlash) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
@@ -275,7 +482,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
-                    failure: android.hardware.camera2.CaptureFailure
+                    failure: CaptureFailure
                 ) {
                     captureInFlight.set(false)
                 }
@@ -290,12 +497,14 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
         cameraHandler.post {
             val session = captureSession ?: return@post
             val device = cameraDevice ?: return@post
+            val surface = previewSurface ?: return@post
             runCatching {
                 val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                    addTarget(previewSurface ?: return@post)
+                    addTarget(surface)
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentExposureCompensation)
                     set(
                         CaptureRequest.FLASH_MODE,
                         if (enabled && hasFlash) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
@@ -314,7 +523,39 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
             surfaceReady = false
             restartRequested = false
             closeCamera()
-            if (!openingCamera && !cameraClosePending && cameraDevice == null) cameraThread.quitSafely()
+            if (!openingCamera && !cameraClosePending && cameraDevice == null) {
+                cameraThread.quitSafely()
+            }
+        }
+    }
+
+    private fun closeCamera() {
+        runCatching { captureSession?.close() }
+        captureSession = null
+        runCatching { previewSurface?.release() }
+        previewSurface = null
+        runCatching { imageReader?.close() }
+        imageReader = null
+
+        val device = cameraDevice
+        if (device != null) {
+            cameraClosePending = true
+            runCatching { device.close() }
+            cameraDevice = null
+        }
+        openingCamera = false
+    }
+
+    private fun finishCloseOrRestart() {
+        if (released) {
+            if (!openingCamera && !cameraClosePending && cameraDevice == null) {
+                cameraThread.quitSafely()
+            }
+            return
+        }
+        if (restartRequested && !openingCamera && !cameraClosePending && cameraDevice == null) {
+            restartRequested = false
+            if (surfaceReady) openCamera()
         }
     }
 
@@ -333,8 +574,10 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
                 val characteristics = cameraManager.getCameraCharacteristics(id)
                 if (characteristics.get(CameraCharacteristics.LENS_FACING) == facing) id else null
             } ?: cameraManager.cameraIdList.firstOrNull() ?: return
+
             val characteristics = cameraManager.getCameraCharacteristics(selected)
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+
             val previewSizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
             val targetRatio = 4f / 3f
             val boundedPreviewSizes = previewSizes.filter {
@@ -346,6 +589,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
                 abs(size.width.toFloat() / size.height - targetRatio) * 10_000f -
                     minOf(size.width * size.height, 1920 * 1080).toFloat() / 1_000_000f
             } ?: return
+
             val jpegSizes = map.getOutputSizes(ImageFormat.JPEG).orEmpty()
             val cappedJpegs = jpegSizes.filter {
                 it.width.toLong() * it.height <= 8_000_000L &&
@@ -361,11 +605,29 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
             cameraId = selected
             sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
             hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            exposureRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            exposureStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) ?: Rational(1, 3)
+            currentExposureCompensation = 0.coerceIn(
+                exposureRange?.lower ?: 0,
+                exposureRange?.upper ?: 0
+            )
             previewSize = selectedPreview
-            Log.i(TAG, "Opening camera=$selected preview=${selectedPreview.width}x${selectedPreview.height} jpeg=${selectedJpeg.width}x${selectedJpeg.height}")
-            surfaceTexture?.setDefaultBufferSize(selectedPreview.width, selectedPreview.height)
+
+            Log.i(
+                TAG,
+                "Opening camera=$selected facing=$facing sensorOrientation=$sensorOrientation " +
+                    "preview=${selectedPreview.width}x${selectedPreview.height} jpeg=${selectedJpeg.width}x${selectedJpeg.height}"
+            )
+
+            val texture = surfaceTexture
+            mainHandler.post {
+                texture?.setDefaultBufferSize(selectedPreview.width, selectedPreview.height)
+                updatePreviewTransform()
+            }
+
             imageReader = ImageReader.newInstance(selectedJpeg.width, selectedJpeg.height, ImageFormat.JPEG, 2)
-            updatePreviewTransform()
             openingCamera = true
             cameraManager.openCamera(selected, stateCallback, cameraHandler)
         } catch (error: SecurityException) {
@@ -384,6 +646,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
             openingCamera = false
             Log.i(TAG, "Camera opened id=${camera.id} surfaceReady=$surfaceReady released=$released")
             cameraDevice = camera
+            mainHandler.post { updatePreviewTransform() }
             if (released || !surfaceReady || restartRequested) {
                 closeCamera()
                 return
@@ -394,7 +657,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
         override fun onDisconnected(camera: CameraDevice) {
             Log.w(TAG, "Camera disconnected id=${camera.id}")
             cameraClosePending = true
-            camera.close()
+            runCatching { camera.close() }
             if (cameraDevice === camera) cameraDevice = null
             openingCamera = false
             finishCloseOrRestart()
@@ -403,7 +666,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
         override fun onError(camera: CameraDevice, error: Int) {
             Log.e(TAG, "Camera error id=${camera.id} code=$error")
             cameraClosePending = true
-            camera.close()
+            runCatching { camera.close() }
             if (cameraDevice === camera) cameraDevice = null
             openingCamera = false
             finishCloseOrRestart()
@@ -423,7 +686,9 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
         val size = previewSize ?: return
         texture.setDefaultBufferSize(size.width, size.height)
         previewSurface = Surface(texture)
+
         try {
+            @Suppress("DEPRECATION")
             device.createCaptureSession(
                 listOfNotNull(previewSurface, reader.surface),
                 object : CameraCaptureSession.StateCallback() {
@@ -440,6 +705,7 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
                                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentExposureCompensation)
                                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                             }.build()
                             session.setRepeatingRequest(previewRequest, null, cameraHandler)
@@ -466,104 +732,81 @@ private class Camera2PreviewView(context: Context) : TextureView(context), Textu
         }
     }
 
-    private fun jpegRotation(): Int {
-        val deviceDegrees = when (context.display?.rotation ?: Surface.ROTATION_0) {
+    private fun displayRotationDegrees(): Int {
+        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+                .defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+        return when (rotation) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
         }
+    }
+
+    private fun previewRotationDegrees(): Int {
+        val displayDeg = displayRotationDegrees()
         return if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (sensorOrientation + deviceDegrees) % 360
+            (sensorOrientation + displayDeg) % 360
         } else {
-            (sensorOrientation - deviceDegrees + 360) % 360
+            (sensorOrientation - displayDeg + 360) % 360
         }
     }
 
+    private fun jpegRotation(): Int = previewRotationDegrees()
+
+    /**
+     * Menyesuaikan buffer SurfaceTexture (landscape 4:3) ke TextureView portrait (3:4).
+     * Orientasi sensor dan mirror kamera depan sudah ditangani otomatis oleh
+     * SurfaceTexture, jadi di sini cukup skala dan kompensasi rotasi layar.
+     */
     private fun updatePreviewTransform() {
         val size = previewSize ?: return
-        if (width == 0 || height == 0) return
-        // The camera screen is a portrait surface. Do not use display/device
-        // rotation here: Android can report a transient 180° rotation while a
-        // portrait dialog is still shown, which flips the live image. Keep the
-        // preview aligned to the sensor's fixed portrait orientation; capture
-        // JPEG orientation remains independently calculated in jpegRotation().
-        val rotation = ((sensorOrientation % 360) + 360) % 360
-        val bufferWidth = size.width.toFloat()
-        val bufferHeight = size.height.toFloat()
-        val viewWidth = width.toFloat()
-        val viewHeight = height.toFloat()
-        val rotated = rotation == 90 || rotation == 270
-        val fillScale = if (rotated) {
-            max(viewWidth / bufferHeight, viewHeight / bufferWidth)
+        val applyMatrix = {
+            val viewW = width.toFloat()
+            val viewH = height.toFloat()
+            if (viewW > 0f && viewH > 0f && !released) {
+                val displayDeg = displayRotationDegrees()
+                val rotationDegrees = previewRotationDegrees()
+                val swap = rotationDegrees == 90 || rotationDegrees == 270
+
+                val viewRect = RectF(0f, 0f, viewW, viewH)
+                val bufferRect = RectF(0f, 0f, size.height.toFloat(), size.width.toFloat())
+                val centerX = viewRect.centerX()
+                val centerY = viewRect.centerY()
+
+                val matrix = Matrix()
+                if (swap) {
+                    bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+                    matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+
+                    // Center-crop agar mengisi penuh kotak 3:4 tanpa gepeng
+                    val bufferRatio = size.height.toFloat() / size.width.toFloat()
+                    val viewRatio = viewW / viewH
+                    val scale = max(viewRatio / bufferRatio, bufferRatio / viewRatio)
+                    matrix.postScale(scale, scale, centerX, centerY)
+                } else {
+                    val bufferRatio = size.width.toFloat() / size.height.toFloat()
+                    val viewRatio = viewW / viewH
+                    val scaleX = if (bufferRatio > viewRatio) bufferRatio / viewRatio else 1f
+                    val scaleY = if (bufferRatio < viewRatio) viewRatio / bufferRatio else 1f
+                    matrix.postScale(scaleX, scaleY, centerX, centerY)
+                }
+
+                matrix.postRotate(-displayDeg.toFloat(), centerX, centerY)
+
+                setTransform(matrix)
+            }
+        }
+
+        if (Looper.myLooper() == mainHandler.looper) {
+            applyMatrix()
         } else {
-            max(viewWidth / bufferWidth, viewHeight / bufferHeight)
-        }
-        // TextureView maps the camera buffer into its view bounds before this
-        // transform. Compensate for that non-uniform mapping, then rotate and
-        // center-crop using the actual buffer aspect ratio.
-        val scaleX = fillScale * bufferWidth / viewWidth
-        val scaleY = fillScale * bufferHeight / viewHeight
-        val viewCenterX = width / 2f
-        val viewCenterY = height / 2f
-        val values = when (rotation) {
-            90 -> floatArrayOf(
-                0f, -scaleY, viewCenterX + scaleY * viewHeight / 2f,
-                scaleX, 0f, viewCenterY - scaleX * viewWidth / 2f,
-                0f, 0f, 1f
-            )
-            180 -> floatArrayOf(
-                -scaleX, 0f, viewCenterX + scaleX * viewWidth / 2f,
-                0f, -scaleY, viewCenterY + scaleY * viewHeight / 2f,
-                0f, 0f, 1f
-            )
-            270 -> floatArrayOf(
-                0f, scaleY, viewCenterX - scaleY * viewHeight / 2f,
-                -scaleX, 0f, viewCenterY + scaleX * viewWidth / 2f,
-                0f, 0f, 1f
-            )
-            else -> floatArrayOf(
-                scaleX, 0f, viewCenterX - scaleX * viewWidth / 2f,
-                0f, scaleY, viewCenterY - scaleY * viewHeight / 2f,
-                0f, 0f, 1f
-            )
-        }
-        if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            values[0] = -values[0]
-            values[1] = -values[1]
-            values[2] = width - values[2]
-        }
-        val transform = Matrix().apply { setValues(values) }
-        setTransform(transform)
-    }
-
-    private fun closeCamera() {
-        if (Looper.myLooper() !== cameraThread.looper) {
-            if (!released) cameraHandler.post { closeCamera() }
-            return
-        }
-        runCatching { captureSession?.stopRepeating() }
-        captureSession?.close()
-        captureSession = null
-        val closingDevice = cameraDevice
-        if (closingDevice != null) {
-            cameraClosePending = true
-            closingDevice.close()
-        }
-        cameraDevice = null
-        imageReader?.close()
-        imageReader = null
-        previewSurface?.release()
-        previewSurface = null
-        captureInFlight.set(false)
-    }
-
-    private fun finishCloseOrRestart() {
-        if (released) {
-            if (!openingCamera && !cameraClosePending && cameraDevice == null) cameraThread.quitSafely()
-        } else if (restartRequested && surfaceReady && cameraDevice == null && !openingCamera) {
-            restartRequested = false
-            openCamera()
+            mainHandler.post { applyMatrix() }
         }
     }
 }

@@ -37,11 +37,12 @@ internal fun parseContactUser(uObj: JSONObject): ContactUser = ContactUser(
 internal suspend fun SyndicApiClient.listCircles(): Result<List<CircleItem>> =
     withContext(Dispatchers.IO) {
         runCatching {
+            val snapshotStartedAt = System.currentTimeMillis()
             val groups = fetchCircleGroups()
             val directs = fetchDirectChats()
             synchronized(circleDataLock) {
                 localStore.syncCircles(groups)
-                localStore.syncDirects(directs)
+                localStore.syncDirects(directs, snapshotStartedAt)
                 val pendingDeletes = localStore.pendingCircleDeleteIds()
                 val activeGroups = groups.filterNot { isCircleDeleted(it.id) || it.id in pendingDeletes }
                 val activeDirects = directs.filterNot { isCircleDeleted(it.id) || localStore.isDirectHidden(it.id) }
@@ -128,7 +129,10 @@ internal suspend fun SyndicApiClient.createCircle(name: String, kind: String = "
  * idempoten) lalu simpan identitas peer ke cache lokal. Tidak lagi membuat
  * circle: domain chat 2 orang sudah terpisah dari circles.
  */
-internal suspend fun SyndicApiClient.ensureDirectCircle(targetUserId: String): Result<CircleItem> =
+internal suspend fun SyndicApiClient.ensureDirectCircle(
+    targetUserId: String,
+    fallbackPeer: ContactUser? = null
+): Result<CircleItem> =
     withContext(Dispatchers.IO) {
         runCatching {
             pendingDirectCircleDeletes[targetUserId]?.await()
@@ -136,7 +140,17 @@ internal suspend fun SyndicApiClient.ensureDirectCircle(targetUserId: String): R
             val respJson = postJson("/api/directs", payload, authenticated = true)
             val d = respJson.getJSONObject("direct")
             val peerObj = d.optJSONObject("peer")
-            val peer = if (peerObj != null) parseContactUser(peerObj) else null
+            val cachedPeer = localStore.getCachedContacts()
+                .asSequence()
+                .mapNotNull { contact ->
+                    when (targetUserId) {
+                        contact.requester.id -> contact.requester
+                        contact.recipient.id -> contact.recipient
+                        else -> null
+                    }
+                }
+                .firstOrNull()
+            val peer = if (peerObj != null) parseContactUser(peerObj) else fallbackPeer ?: cachedPeer
             val item = CircleItem(
                 id = d.getString("id"),
                 name = peer?.displayName?.takeIf { it.isNotBlank() } ?: "Chat Pribadi",

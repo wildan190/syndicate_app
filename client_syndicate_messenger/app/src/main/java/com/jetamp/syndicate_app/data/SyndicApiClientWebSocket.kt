@@ -261,6 +261,7 @@ class SyndicPresenceSocket(private val api: SyndicApiClient) {
                                     // An incoming message makes a locally hidden direct room visible again.
                                     // Refresh the room row first so SQLite can render it in Chats immediately.
                                     api.listCircles()
+                                    api.restoreDirectAfterIncomingMessage(parts[1])
                                     api.localStore.unhideDirectLocal(parts[1])
                                 }
                                 if (event == "message_deleted") {

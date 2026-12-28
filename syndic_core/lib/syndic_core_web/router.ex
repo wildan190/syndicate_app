@@ -63,6 +63,20 @@ defmodule SyndicCoreWeb.Router do
     post "/feed", FeedController, :create
     post "/feed/:post_id/like", FeedController, :toggle_like
 
+    # Moments = stories 24 jam, terbatas ke diri sendiri dan accepted contacts
+    get "/moments", MomentsController, :index
+    post "/moments", MomentsController, :create
+    post "/moments/:id/view", MomentsController, :view
+    get "/moments/:id/views", MomentsController, :viewers
+    delete "/moments/:id", MomentsController, :delete
+
+    # Explicit story aliases used by the story rail and viewer sheet.
+    get "/stories", MomentsController, :index
+    post "/stories", MomentsController, :create
+    post "/stories/:id/view", MomentsController, :view
+    get "/stories/:id/views", MomentsController, :viewers
+    delete "/stories/:id", MomentsController, :delete
+
     # Media Object Storage (Nevacloud S3)
     post "/media/upload", MediaController, :upload
     get "/media/object/*key", MediaController, :download

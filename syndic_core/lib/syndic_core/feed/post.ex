@@ -9,6 +9,9 @@ defmodule SyndicCore.Feed.Post do
     belongs_to :author, SyndicCore.Accounts.User
     field :content, :string
     field :media_url, :string
+    field :media_type, :string
+    field :location, :map
+    field :mentions, {:array, :binary_id}, default: []
     field :visibility, :string, default: "accepted_contacts"
 
     timestamps(type: :utc_datetime_usec)
@@ -16,8 +19,17 @@ defmodule SyndicCore.Feed.Post do
 
   def changeset(post, attrs) do
     post
-    |> cast(attrs, [:author_id, :content, :media_url, :visibility])
+    |> cast(attrs, [
+      :author_id,
+      :content,
+      :media_url,
+      :media_type,
+      :location,
+      :mentions,
+      :visibility
+    ])
     |> validate_required([:author_id, :content])
-    |> validate_length(:content, min: 1, max: 1000)
+    |> validate_length(:content, min: 1, max: 250)
+    |> validate_inclusion(:media_type, ["image", "video", "audio"], allow_nil: true)
   end
 end

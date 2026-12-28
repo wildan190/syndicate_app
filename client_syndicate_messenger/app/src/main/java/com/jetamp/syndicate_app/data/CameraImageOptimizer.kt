@@ -19,6 +19,20 @@ internal object CameraImageOptimizer {
     @Keep
     private external fun scaleArgb8888(source: Bitmap, destination: Bitmap): Boolean
 
+    @Keep
+    private external fun enhanceAppleColorNative(source: Bitmap, destination: Bitmap): Boolean
+
+    /** Returns a color-science and restrained micro-contrast processed copy. */
+    fun enhanceAppleColor(source: Bitmap): Bitmap {
+        require(source.config == Bitmap.Config.ARGB_8888) { "Pemrosesan warna membutuhkan RGBA_8888" }
+        val destination = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        if (!enhanceAppleColorNative(source, destination)) {
+            destination.recycle()
+            error("NDK gagal memproses warna foto")
+        }
+        return destination
+    }
+
     fun saveCameraHeic(
         context: Context,
         jpegBytes: ByteArray,
@@ -53,25 +67,30 @@ internal object CameraImageOptimizer {
                 true
             ).also { if (it !== oriented) oriented.recycle() }
         } else oriented
+        val colorOutput = try {
+            enhanceAppleColor(output)
+        } finally {
+            output.recycle()
+        }
 
         val outputFile = File(context.cacheDir, "cam_${System.currentTimeMillis()}.heic")
         var writer: HeifWriter? = null
         try {
             writer = HeifWriter.Builder(
                 outputFile.absolutePath,
-                output.width,
-                output.height,
+                colorOutput.width,
+                colorOutput.height,
                 HeifWriter.INPUT_MODE_BITMAP
             ).setQuality(heicQuality).build()
             writer.start()
-            writer.addBitmap(output)
+            writer.addBitmap(colorOutput)
             writer.stop(10_000)
         } catch (error: Throwable) {
             outputFile.delete()
             throw IllegalStateException("Perangkat gagal menyimpan foto HEIC", error)
         } finally {
             runCatching { writer?.close() }
-            output.recycle()
+            colorOutput.recycle()
         }
         check(outputFile.exists() && outputFile.length() > 0L) { "Foto HEIC kosong" }
         return outputFile
@@ -113,7 +132,7 @@ internal object CameraImageOptimizer {
                 .also { if (it !== decoded) decoded.recycle() }
         }
         val scale = minOf(1f, maxDimension.toFloat() / maxOf(oriented.width, oriented.height))
-        val output = if (scale < 1f) {
+        val scaled = if (scale < 1f) {
             val target = Bitmap.createBitmap(
                 (oriented.width * scale).toInt().coerceAtLeast(1),
                 (oriented.height * scale).toInt().coerceAtLeast(1),
@@ -123,6 +142,11 @@ internal object CameraImageOptimizer {
             oriented.recycle()
             target
         } else oriented
+        val output = try {
+            enhanceAppleColor(scaled)
+        } finally {
+            scaled.recycle()
+        }
 
         val outputFile = File(context.cacheDir, "cam_${System.currentTimeMillis()}.jpg")
         try {

@@ -39,23 +39,15 @@ class SyndicNotificationReplyReceiver : BroadcastReceiver() {
                     return@launch
                 }
 
+                // Make sure a new direct room is represented in local chat state
+                // before storing the quick reply, then persist the server's
+                // canonical message so Chats and the room agree immediately.
+                if (roomType == "direct") api.listCircles()
                 val encryptedReply = SyndicCrypt.encryptE2EE(reply, roomId)
                 api.sendMessage(roomType, roomId, encryptedReply)
-                    .onSuccess {
-                        // Update the active MessagingStyle notification in
-                        // place. Cancelling it makes SystemUI tear down the
-                        // expanded conversation while the inline reply panel
-                        // is open, which causes visible notification-shade
-                        // jank on some Samsung builds.
-                        postMessageNotification(
-                            context = context,
-                            title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Pesan" },
-                            messageBody = reply,
-                            senderName = "Anda",
-                            roomType = roomType,
-                            roomId = roomId,
-                            messageId = "quick_reply_${System.currentTimeMillis()}"
-                        )
+                    .onSuccess { canonical ->
+                        api.localStore.upsertMessages(listOf(canonical))
+                        recordQuickReplyNotificationHistory(context, roomType, roomId, reply)
                         Log.i(TAG, "Quick reply sent roomType=$roomType")
                     }
                     .onFailure { error ->

@@ -102,9 +102,24 @@ class SyndicApiClient(context: Context) {
     internal fun isCircleDeleted(circleId: String): Boolean =
         deletedCircleIds.contains(circleId)
 
+    /** Direct deletion is device-local; SQLite visibility is authoritative after reactivation. */
+    internal fun isRoomDeleted(roomType: String, roomId: String): Boolean =
+        if (roomType.equals("direct", ignoreCase = true)) {
+            localStore.isDirectHidden(roomId)
+        } else {
+            isCircleDeleted(roomId)
+        }
+
     internal fun restoreCircleAfterDeleteFailure(circleId: String) {
         synchronized(circleDataLock) {
             deletedCircleIds.remove(circleId)
+        }
+    }
+
+    /** A new message reactivates a device-hidden direct room and its in-memory tombstone. */
+    internal fun restoreDirectAfterIncomingMessage(roomId: String) {
+        synchronized(circleDataLock) {
+            deletedCircleIds.remove(roomId)
         }
     }
 

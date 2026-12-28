@@ -40,7 +40,7 @@ internal suspend fun SyndicApiClient.listMessages(
                 )
             }
             synchronized(circleDataLock) {
-                if (isCircleDeleted(circleId)) {
+                if (isRoomDeleted(roomType, circleId)) {
                     emptyList()
                 } else {
                     // Read reset cutoff while holding the same lock as local delete.

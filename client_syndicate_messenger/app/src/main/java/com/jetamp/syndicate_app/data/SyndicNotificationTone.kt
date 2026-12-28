@@ -27,7 +27,10 @@ internal object SyndicNotificationTone {
     }
 
     fun channelId(choice: String): String =
-        if (choice == VERTU) "syndic_messages_vertu_v2" else "syndic_messages_bbm_v2"
+        // Android notification channel sound is immutable after creation. A
+        // versioned ID forces existing installs off channels that inherited
+        // the system default sound before the custom tone was configured.
+        if (choice == VERTU) "syndic_messages_vertu_v3" else "syndic_messages_bbm_v3"
 
     fun ensureChannel(context: Context, choice: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

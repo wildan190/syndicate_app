@@ -25,6 +25,7 @@ class MainActivity : ComponentActivity() {
     // Diangkat sebagai state Compose agar MainRoot bisa langsung mengolahnya.
     private var incomingShare by mutableStateOf<List<Uri>>(emptyList())
     private var openContactInvitations by mutableStateOf(false)
+    private var notificationRoom by mutableStateOf<Triple<String, String, String>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Penanganan Android 12 Splash Screen API (Kompatibel dengan Android 11+)
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
         }
 
         readShareIntent(intent)
+        readNotificationRoom(intent)
         openContactInvitations = intent?.getStringExtra("notification_destination") == "contacts"
 
         val api = SyndicApiClient(applicationContext)
@@ -58,7 +60,9 @@ class MainActivity : ComponentActivity() {
                     incomingShare = incomingShare,
                     onShareConsumed = { incomingShare = emptyList() },
                     openContactsRequest = openContactInvitations,
-                    onOpenContactsConsumed = { openContactInvitations = false }
+                    onOpenContactsConsumed = { openContactInvitations = false },
+                    notificationRoom = notificationRoom,
+                    onNotificationRoomConsumed = { notificationRoom = null }
                 )
             }
         }
@@ -70,7 +74,22 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         readShareIntent(intent)
+        readNotificationRoom(intent)
         openContactInvitations = intent.getStringExtra("notification_destination") == "contacts"
+    }
+
+    private fun readNotificationRoom(intent: Intent?) {
+        if (intent == null) {
+            notificationRoom = null
+            return
+        }
+        val type = intent.getStringExtra("room_type")
+            ?: intent.data?.pathSegments?.getOrNull(0)
+        val id = intent.getStringExtra("room_id")
+            ?: intent.data?.pathSegments?.getOrNull(1)
+        notificationRoom = if (!id.isNullOrBlank() && type != null && type in setOf("direct", "circle")) {
+            Triple(type, id, intent.getStringExtra("notification_room_title").orEmpty())
+        } else null
     }
 
     private fun readShareIntent(intent: Intent?) {

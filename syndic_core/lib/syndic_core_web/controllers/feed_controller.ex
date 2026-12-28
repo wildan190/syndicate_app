@@ -30,6 +30,9 @@ defmodule SyndicCoreWeb.FeedController do
             author_id: post.author_id,
             content: post.content,
             media_url: post.media_url,
+            media_type: post.media_type,
+            location: post.location,
+            mentions: post.mentions,
             visibility: post.visibility,
             inserted_at: post.inserted_at
           }

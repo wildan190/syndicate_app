@@ -11,7 +11,6 @@ internal object SyndicChatSounds {
     private var incomingSound = 0
     private var outgoingSound = 0
     private val loaded = mutableSetOf<Int>()
-    private val pending = mutableListOf<Int>()
 
     @Synchronized
     private fun ensureLoaded(context: Context) {
@@ -27,11 +26,7 @@ internal object SyndicChatSounds {
         pool = soundPool
         soundPool.setOnLoadCompleteListener { _, sampleId, status ->
             if (status == 0) {
-                val readyToPlay = synchronized(this) {
-                    loaded += sampleId
-                    pending.filter { it == sampleId }.also { pending.removeAll(it.toSet()) }
-                }
-                readyToPlay.forEach { soundPool.play(it, 0.55f, 0.55f, 1, 0, 1f) }
+                synchronized(this) { loaded += sampleId }
             }
         }
         incomingSound = soundPool.load(context.applicationContext, R.raw.iphone_message_swoosh, 1)
@@ -49,7 +44,6 @@ internal object SyndicChatSounds {
         synchronized(this) {
             if (soundId == 0) return
             if (soundId in loaded) soundPool.play(soundId, 0.55f, 0.55f, 1, 0, 1f)
-            else pending += soundId
         }
     }
 }

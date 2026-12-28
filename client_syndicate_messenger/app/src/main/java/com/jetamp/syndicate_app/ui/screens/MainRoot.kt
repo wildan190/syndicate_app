@@ -114,7 +114,9 @@ fun MainRoot(
     incomingShare: List<Uri> = emptyList(),
     onShareConsumed: () -> Unit = {},
     openContactsRequest: Boolean = false,
-    onOpenContactsConsumed: () -> Unit = {}
+    onOpenContactsConsumed: () -> Unit = {},
+    notificationRoom: Triple<String, String, String>? = null,
+    onNotificationRoomConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var currentUser by remember { mutableStateOf<UserProfile?>(null) }
@@ -133,6 +135,31 @@ fun MainRoot(
             selectedTab = 1
             onOpenContactsConsumed()
         }
+    }
+
+    LaunchedEffect(notificationRoom, currentUser?.id) {
+        val request = notificationRoom ?: return@LaunchedEffect
+        val user = currentUser ?: return@LaunchedEffect
+        val (requestedType, requestedId, notificationTitle) = request
+        val cachedRoom = withContext(Dispatchers.IO) {
+            api.localStore.getRooms(user.id).firstOrNull {
+                it.id == requestedId && it.roomType() == requestedType
+            }
+        }
+        // Open immediately from SQLite. If the room row was evicted, a minimal
+        // room identity still lets ChatRoomScreen load local messages and sync
+        // the authoritative room in the background.
+        val room = cachedRoom ?: CircleItem(
+            id = requestedId,
+            name = notificationTitle.ifBlank { if (requestedType == "direct") "Chat Pribadi" else "Grup" },
+            kind = if (requestedType == "direct") "direct" else "group",
+            ownerId = "",
+            maxMembers = if (requestedType == "direct") 2 else 30,
+            memberCount = if (requestedType == "direct") 2 else 0
+        )
+        selectedTab = 0
+        selectedCircle = room
+        onNotificationRoomConsumed()
     }
 
     // Circle yang sedang dipratinjau (tap-hold di daftar chat). Saat tidak null,

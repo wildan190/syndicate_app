@@ -47,6 +47,20 @@ internal suspend fun SyndicApiClient.syncPendingOperations(): Result<Int> = sync
                         if (localId.isNotBlank()) localStore.deleteFeedItem(localId)
                         localStore.upsertFeed(latest)
                     }
+                    "story_publish" -> {
+                        val storyPayload = JSONObject().put("content", payload.optString("content"))
+                        val localPath = payload.optString("local_path").takeIf { it.isNotBlank() }
+                        if (localPath != null) {
+                            val file = java.io.File(localPath)
+                            if (!file.exists()) error("Foto story lokal tidak ditemukan")
+                            val fileName = payload.optString("file_name", file.name)
+                            val mimeType = payload.optString("mime_type", "image/jpeg")
+                            val uploaded = uploadMedia(file, fileName, mimeType).getOrThrow()
+                            storyPayload.put("media_url", uploaded.mediaUrl).put("media_type", "image")
+                        }
+                        postJson("/api/stories", storyPayload, authenticated = true)
+                        cachedProfile()?.id?.let { userId -> listStories(userId).getOrThrow() }
+                    }
                     "feed_like" -> {
                         val latest = listFeed().getOrThrow()
                         val postId = payload.getString("post_id")

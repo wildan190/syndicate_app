@@ -98,7 +98,10 @@ class ChatRoomViewModel(
     private val roomType: String get() = circle.roomType()
 
     private fun getLocalDecryptedMessages(circleId: String): List<MessageItem> {
-        val raw = api.localStore.getMessages(roomType, circleId)
+        // Keep the local-first snapshot window identical to loadMessages(). If
+        // refreshMessagesLocal() reads the default 50 while a network snapshot
+        // has 500 rows, the UI alternates list sizes and repeatedly re-scrolls.
+        val raw = api.localStore.getMessages(roomType, circleId, limit = 500)
         return raw.map { msg ->
             msg.copy(body = SyndicCrypt.decryptE2EE(msg.body, circleId))
         }
@@ -116,6 +119,8 @@ class ChatRoomViewModel(
     private val textSendMutex = Mutex()
     private val attachmentSendInFlight = AtomicBoolean(false)
     private val messageLoadGeneration = AtomicLong(0L)
+    private var directRoomMetadataLoaded = false
+    private var initialMessageLoadRetries = 0
     private var wsManager: com.jetamp.syndicate_app.data.SyndicWebSocketManager? = null
     private var peerTypingJob: kotlinx.coroutines.Job? = null
     private var selfTypingJob: kotlinx.coroutines.Job? = null
@@ -202,7 +207,10 @@ class ChatRoomViewModel(
               isDraft = false
               return@withLock true
           }
-          api.ensureDirectCircle(peerId).fold(
+          api.ensureDirectCircle(
+            targetUserId = peerId,
+            fallbackPeer = circle.members.firstOrNull { it.id == peerId }
+          ).fold(
             onSuccess = { real ->
                 val previousId = activeCircleId
                 activeCircleId = real.id
@@ -457,7 +465,7 @@ class ChatRoomViewModel(
     }
 
     fun refreshMessagesLocal() {
-        if (api.isCircleDeleted(circleId)) {
+        if (api.isRoomDeleted(roomType, circleId)) {
             _uiState.update { it.copy(messages = emptyList()) }
             return
         }
@@ -468,7 +476,7 @@ class ChatRoomViewModel(
     suspend fun loadMessages() {
         // Ruang draft belum punya circle di server -> belum ada yang bisa dimuat.
         if (isDraft) return
-        if (api.isCircleDeleted(circleId)) {
+        if (api.isRoomDeleted(roomType, circleId)) {
             withContext(Dispatchers.IO) {
                 synchronized(api.circleDataLock) {
                     api.localStore.deleteCircleLocal(circleId)
@@ -480,16 +488,23 @@ class ChatRoomViewModel(
         }
         val requestedCircleId = circleId
         val generation = messageLoadGeneration.incrementAndGet()
+        // Notification taps can open a direct room before its row is present in
+        // SQLite. Refresh that identity first so the incoming message and its
+        // preview have a room row even when this is the recipient's first open.
+        if (roomType == "direct" && !directRoomMetadataLoaded) {
+            directRoomMetadataLoaded = api.listCircles().isSuccess
+        }
         api.listMessages(roomType, requestedCircleId).onSuccess { list ->
+            if (list.isNotEmpty()) initialMessageLoadRetries = 0
             if (generation != messageLoadGeneration.get() || requestedCircleId != circleId) return@onSuccess
-            if (api.isCircleDeleted(circleId)) {
+            if (api.isRoomDeleted(roomType, circleId)) {
                 _uiState.update { it.copy(messages = emptyList(), statusNote = null, initialMessagesLoaded = true) }
                 return@onSuccess
             }
             // Server terjangkau kembali -> catatan "time out" dibersihkan dan
             // pesan yang sebelumnya gagal dikirim dicoba ulang otomatis.
             autoRecoverFailedMessages()
-            if (api.isCircleDeleted(circleId)) {
+            if (api.isRoomDeleted(roomType, circleId)) {
                 _uiState.update { it.copy(messages = emptyList(), statusNote = null, initialMessagesLoaded = true) }
                 return@onSuccess
             }
@@ -576,11 +591,34 @@ class ChatRoomViewModel(
                     unread.forEach { msg -> readAckFlow.tryEmit(msg.id) }
                 }
             }
+            if (
+                roomType == "direct" && list.isEmpty() &&
+                api.localStore.getMessages(roomType, requestedCircleId).isEmpty() &&
+                isScreenVisible && initialMessageLoadRetries < 2
+            ) {
+                // A newly-created direct room and its first message can become
+                // visible on separate backend reads. Retry the empty first
+                // snapshot briefly so notification-open does not strand a blank room.
+                val retryDelay = 900L shl initialMessageLoadRetries
+                initialMessageLoadRetries++
+                viewModelScope.launch {
+                    delay(retryDelay)
+                    if (isScreenVisible && requestedCircleId == circleId) loadMessages()
+                }
+            }
         }.onFailure {
-            if (api.isCircleDeleted(circleId)) {
+            if (api.isRoomDeleted(roomType, circleId)) {
                 _uiState.update { it.copy(messages = emptyList(), statusNote = null) }
             }
             _uiState.update { it.copy(initialMessagesLoaded = true) }
+            if (isScreenVisible && initialMessageLoadRetries < 3) {
+                val retryDelay = 700L shl initialMessageLoadRetries
+                initialMessageLoadRetries++
+                viewModelScope.launch {
+                    delay(retryDelay)
+                    if (isScreenVisible && requestedCircleId == circleId) loadMessages()
+                }
+            }
         }
     }
 
@@ -638,7 +676,10 @@ class ChatRoomViewModel(
         tempId: String,
         tempMessage: MessageItem
     ): Boolean {
-        val recoveredCircle = api.ensureDirectCircle(peerId).getOrElse { return false }
+        val recoveredCircle = api.ensureDirectCircle(
+            targetUserId = peerId,
+            fallbackPeer = circle.members.firstOrNull { it.id == peerId }
+        ).getOrElse { return false }
         if (recoveredCircle.id == failedCircleId) return false
 
         pollingJob?.cancel()
@@ -1279,53 +1320,11 @@ class ChatRoomViewModel(
                 _uiState.update { it.copy(statusNote = "File gambar coretan tidak valid.") }
                 return@launch
             }
-            val tempId = "opt_anno_${java.util.UUID.randomUUID()}"
-            val fileName = file.name
-            val tempMessage = MessageItem(
-                id = tempId,
-                roomType = roomType,
-                circleId = circleId,
-                senderId = currentUser.id,
-                kind = "media",
-                body = fileName,
-                mediaUrl = null,
-                mediaKey = null,
-                mimeType = resolvedMime,
-                fileName = fileName,
-                sizeBytes = file.length(),
-                localPath = file.absolutePath,
-                deliveredAt = null,
-                readAt = null,
-                insertedAt = com.jetamp.syndicate_app.ui.components.nowUtcIso(),
-                localPaths = listOf(file.absolutePath)
-            )
-
-            withContext(Dispatchers.IO) {
-                api.localStore.upsertMessages(listOf(tempMessage))
-            }
-            refreshMessagesLocal()
-
-            if (!ensureCircleReady()) {
-                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
-                refreshMessagesLocal()
-                return@launch
-            }
-
-            runCatching {
-                val uploaded = api.uploadMedia(file, fileName, resolvedMime).getOrThrow()
-                    .copy(fileName = fileName, mimeType = resolvedMime)
-                api.sendMediaMessage(roomType, circleId, uploaded, file.absolutePath).getOrThrow()
-            }.onSuccess {
-                withContext(Dispatchers.IO) {
-                    api.localStore.deleteMessageLocal(tempId)
-                }
-                loadMessages()
-            }.onFailure { err ->
-                withContext(Dispatchers.IO) { api.localStore.updateMessageAcknowledgement(tempId, "failed", null) }
-                refreshMessagesLocal()
-                val note = friendlyNote(err) ?: "Gagal mengunggah foto. Coba lagi."
-                _uiState.update { it.copy(statusNote = note) }
-            }
+            // Use the exact same local-cache/encrypt/upload/optimistic-message
+            // path as a normal attachment. The previous annotation-only path
+            // could leave a local bubble while its media metadata was racing
+            // with the room refresh, especially for the sender's own photo.
+            sendAttachment(Uri.fromFile(file))
         }
     }
 

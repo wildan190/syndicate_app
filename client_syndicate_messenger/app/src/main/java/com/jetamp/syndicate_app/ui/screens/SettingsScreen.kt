@@ -2,6 +2,7 @@ package com.jetamp.syndicate_app.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,9 +15,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -39,6 +46,77 @@ import com.jetamp.syndicate_app.data.SyndicNotificationTone
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicDivider
 import com.jetamp.syndicate_app.ui.theme.SyndicSectionHeader
+
+private data class ChangelogEntry(
+    val title: String,
+    val details: List<String>,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
+)
+
+private val changelogEntries = listOf(
+    ChangelogEntry(
+        title = "Chat dan balasan",
+        details = listOf(
+            "Balasan menampilkan konteks pesan dan bisa membuka percakapan terkait.",
+            "Lampiran foto jamak tampil bertumpuk dan dapat digeser.",
+            "Bubble pesan pendek dibuat lebih ringkas."
+        ),
+        icon = Icons.Default.ChatBubbleOutline
+    ),
+    ChangelogEntry(
+        title = "Kamera dan foto",
+        details = listOf(
+            "Preview kamera portrait dengan autofocus pada titik sentuh.",
+            "Geser dari titik AF untuk mengatur exposure.",
+            "Foto diproses lewat NDK dan disimpan sebagai HEIC pada perangkat yang mendukung."
+        ),
+        icon = Icons.Default.CameraAlt
+    ),
+    ChangelogEntry(
+        title = "Lampiran",
+        details = listOf(
+            "Preview gambar, GIF, dan PDF tersedia di ruang chat.",
+            "Foto hasil anotasi dikirim kembali sebagai lampiran gambar.",
+            "Pilihan lampiran dibatasi ke format yang didukung aplikasi."
+        ),
+        icon = Icons.Default.PhotoLibrary
+    ),
+    ChangelogEntry(
+        title = "Notifikasi",
+        details = listOf(
+            "Balas pesan langsung dari notifikasi.",
+            "Percakapan menyimpan riwayat pesan di notifikasi."
+        ),
+        icon = Icons.Default.NotificationsActive
+    ),
+    ChangelogEntry(
+        title = "Sinkronisasi lokal dan jaringan",
+        details = listOf(
+            "Daftar chat dan percakapan membaca data lokal lebih dulu.",
+            "Pembaruan jaringan menyegarkan state chat tanpa perlu membuka ulang room.",
+            "Room direct dari notifikasi memuat identitas dan pesan lokal/jaringan, dengan retry singkat saat koneksi terlambat.",
+            "Balasan cepat disimpan ke SQLite dan tidak memaksa panel notifikasi melakukan layout ulang."
+        ),
+        icon = Icons.Default.CloudSync
+    ),
+    ChangelogEntry(
+        title = "Kenyamanan percakapan",
+        details = listOf(
+            "Posisi awal chat menunggu pemuatan SQLite lalu langsung menuju pesan terakhir.",
+            "Scroll tidak lagi dipaksa saat keyboard berubah; pesan baru hanya mengikuti jika kamu berada dekat bawah.",
+            "Tautan punya indikator muat dan tombol untuk membukanya di browser."
+        ),
+        icon = Icons.Default.ChatBubbleOutline
+    ),
+    ChangelogEntry(
+        title = "Kamera dan kirim foto",
+        details = listOf(
+            "Tombol rana memberi bunyi cekrek dan haptic feedback.",
+            "Foto kamera menampilkan pratinjau dengan pilihan ambil ulang atau kirim."
+        ),
+        icon = Icons.Default.CameraAlt
+    )
+)
 
 /**
  * Halaman Pengaturan. Salah satu menunya menampilkan Device ID perangkat
@@ -116,6 +194,46 @@ fun SettingsScreen(api: SyndicApiClient, onBack: () -> Unit) {
                     }
                 )
                 SyndicDivider()
+            }
+            item { SyndicSectionHeader(title = "Changelog") }
+            items(changelogEntries.size) { index ->
+                ChangelogCard(entry = changelogEntries[index])
+            }
+            item { Spacer(modifier = Modifier.height(18.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun ChangelogCard(entry: ChangelogEntry) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0xFFF1F5F9))
+            .padding(14.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFDBEAFE)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(entry.icon, contentDescription = null, tint = Color(0xFF0879D1), modifier = Modifier.size(19.dp))
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(entry.title, color = SyndicColors.PureBlack, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Spacer(modifier = Modifier.height(6.dp))
+            entry.details.forEach { detail ->
+                Row(modifier = Modifier.padding(top = 3.dp), verticalAlignment = Alignment.Top) {
+                    Text("•", color = Color(0xFF0879D1), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.width(7.dp))
+                    Text(detail, color = SyndicColors.InkSubtle, fontSize = 12.sp, lineHeight = 17.sp)
+                }
             }
         }
     }

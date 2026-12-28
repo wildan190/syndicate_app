@@ -582,6 +582,11 @@ fun ModernMessageBubble(
     val isPing = message.kind == "ping"
     val isMedia = message.kind == "media"
     val isVoice = message.kind == "voice"
+    val isImageAttachment = isMedia && (
+        message.mimeType?.substringBefore(';')?.startsWith("image/", ignoreCase = true) == true ||
+            message.fileName?.substringAfterLast('.', "")?.lowercase() in
+            setOf("jpg", "jpeg", "png", "heic", "heif", "gif")
+        )
     val timeFormatted = remember(message.insertedAt) { formatTimestamp(message.insertedAt) }
     var previewUrl by remember(message.id) { mutableStateOf<String?>(null) }
 
@@ -747,10 +752,26 @@ fun ModernMessageBubble(
                 }
             }
 
+            val metadataModifier = if (isImageAttachment) {
+                // Keep the photo itself frameless. Only the metadata gets a
+                // small footer surface, so time and delivery state stay attached
+                // to the image as one measured LazyColumn item above the composer.
+                Modifier
+                    .align(Alignment.End)
+                    .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                    .background(
+                        GradientBrush.verticalGradient(
+                            listOf(Color(0xE815263A), Color(0xF20B1421))
+                        )
+                    )
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            } else {
+                Modifier.align(Alignment.End).padding(top = 3.dp)
+            }
             Row(
-                modifier = Modifier.align(Alignment.End).padding(top = 3.dp),
+                modifier = metadataModifier,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = if (isImageAttachment) Arrangement.End else Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = timeFormatted,

@@ -4,6 +4,7 @@ package com.jetamp.syndicate_app.ui.screens
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,8 +16,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -36,6 +39,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -45,8 +50,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import android.view.HapticFeedbackConstants
 import androidx.compose.ui.text.AnnotatedString
@@ -57,6 +63,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
@@ -83,8 +91,11 @@ import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.viewmodel.ChatRoomViewModel
 import com.jetamp.syndicate_app.ui.viewmodel.ChatRoomViewModelFactory
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 @Composable
 fun ChatRoomScreen(
@@ -98,6 +109,7 @@ fun ChatRoomScreen(
 ) {
     val context = LocalContext.current
     var showCamera2 by remember { mutableStateOf(false) }
+    var cameraPreviewFile by remember { mutableStateOf<File?>(null) }
     val feedbackView = LocalView.current
     val scope = rememberCoroutineScope()
     val clipboardManager = LocalClipboardManager.current
@@ -162,15 +174,76 @@ fun ChatRoomScreen(
         )
     }
     var initialMessageLoadFinished by remember(circle.id) { mutableStateOf(false) }
+    var initialPositionApplied by remember(circle.id) { mutableStateOf(false) }
     var previousMessageCount by remember(circle.id) { mutableIntStateOf(uiState.messages.size) }
+    var previousLastMessageId by remember(circle.id) { mutableStateOf(uiState.messages.lastOrNull()?.id) }
     val inputFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val anticipatedImeHeightPx = with(density) {
+        (configuration.screenHeightDp.dp.toPx() * 0.48f).roundToInt()
+    }
+    var pendingKeyboardOpen by remember(circle.id) { mutableStateOf(false) }
+    var keyboardWasVisible by remember(circle.id) { mutableStateOf(false) }
     var chatCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var inputBounds by remember { mutableStateOf<Rect?>(null) }
+    var messageListBounds by remember { mutableStateOf<Rect?>(null) }
     val bubbleBounds = remember { mutableStateMapOf<String, Rect>() }
     var messageListHeight by remember { mutableIntStateOf(0) }
     var actionTarget by remember { mutableStateOf<MessageItem?>(null) }
     var replyThreadRootId by remember { mutableStateOf<String?>(null) }
+
+    suspend fun scrollLatestMessageAboveInput(lastIndex: Int, extraBottomPx: Int = 0) {
+        if (lastIndex < 0) return
+        if (com.jetamp.syndicate_app.BuildConfig.DEBUG) {
+            android.util.Log.d(
+                "SyndicScroll",
+                "place begin index=$lastIndex count=${uiState.messages.size} first=${listState.firstVisibleItemIndex}:${listState.firstVisibleItemScrollOffset}"
+            )
+        }
+        var item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == lastIndex }
+        if (item == null) {
+            // New tail is not composed when the reader is far up the history.
+            // Bring it into layout once, then place it against the composer.
+            listState.scrollToItem(lastIndex)
+            androidx.compose.runtime.withFrameNanos { }
+            item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == lastIndex } ?: return
+        }
+        val listTop = messageListBounds?.top ?: return
+        val composerTop = inputBounds?.top ?: return
+        // LazyList scrollOffset is relative to viewportStartOffset. Subtract
+        // that negative header-padding origin to convert our root coordinate.
+        val safeBottomFromListTop = composerTop - listTop - extraBottomPx - with(density) { 10.dp.toPx() }
+        if (safeBottomFromListTop <= 0f) return
+
+        // One immediate placement avoids competing scroll animations when a
+        // full list receives an optimistic row and then its canonical version.
+        // The lower content padding gives LazyColumn room to clear the overlay.
+        val targetOffset =
+            (item.size - safeBottomFromListTop).roundToInt() - listState.layoutInfo.viewportStartOffset
+        if (com.jetamp.syndicate_app.BuildConfig.DEBUG) {
+            android.util.Log.d(
+                "SyndicScroll",
+                "place target index=$lastIndex itemSize=${item.size} viewportStart=${listState.layoutInfo.viewportStartOffset} listHeight=$messageListHeight listTop=$listTop composerTop=$composerTop reserve=$extraBottomPx safeBottom=$safeBottomFromListTop offset=$targetOffset"
+            )
+        }
+        listState.scrollToItem(lastIndex, scrollOffset = targetOffset)
+        androidx.compose.runtime.withFrameNanos { }
+        androidx.compose.runtime.withFrameNanos { }
+        val lastId = uiState.messages.getOrNull(lastIndex)?.id ?: return
+        val actualBubbleBottom = bubbleBounds[lastId]?.bottom ?: return
+        val actualComposerTop = inputBounds?.top ?: return
+        val correction = actualBubbleBottom - actualComposerTop + with(density) { 10.dp.toPx() }
+        if (com.jetamp.syndicate_app.BuildConfig.DEBUG) {
+            android.util.Log.d(
+                "SyndicScroll",
+                "place verify index=$lastIndex bubbleBottom=$actualBubbleBottom composerTop=$actualComposerTop correction=$correction first=${listState.firstVisibleItemIndex}:${listState.firstVisibleItemScrollOffset}"
+            )
+        }
+        if (correction > 1f) listState.scrollBy(correction)
+    }
 
     fun replyTo(message: MessageItem) {
         scope.launch {
@@ -191,56 +264,109 @@ fun ChatRoomScreen(
         }
     }
 
-    fun requestInputFocusAndScroll() {
-        scope.launch {
-            if (uiState.messages.isNotEmpty()) {
-                listState.animateScrollToItem(uiState.messages.lastIndex)
-            }
-            delay(180)
-            inputFocusRequester.requestFocus()
-            keyboardController?.show()
+    suspend fun prepareInputFocusAndScroll() {
+        if (com.jetamp.syndicate_app.BuildConfig.DEBUG) {
+            android.util.Log.d("SyndicScroll", "prepare focus ime=$imeBottomPx anticipated=$anticipatedImeHeightPx pending=$pendingKeyboardOpen")
+        }
+        if (uiState.messages.isNotEmpty()) {
+            val reserveIme = if (imeBottomPx == 0) anticipatedImeHeightPx else 0
+            pendingKeyboardOpen = reserveIme > 0
+            androidx.compose.runtime.withFrameNanos { }
+            scrollLatestMessageAboveInput(uiState.messages.lastIndex, extraBottomPx = reserveIme)
         }
     }
 
     LaunchedEffect(circle.id) {
         viewModel.loadMessages()
-        val messageCount = viewModel.uiState.value.messages.size
-        if (messageCount > 0) {
-            listState.scrollToItem(messageCount - 1)
+    }
+
+    LaunchedEffect(uiState.initialMessagesLoaded, uiState.messages.size) {
+        if (!uiState.initialMessagesLoaded || initialPositionApplied) return@LaunchedEffect
+        // The first state emission can arrive before the lazy list and the
+        // floating composer have reported root coordinates. Don't mark the
+        // initial scroll complete until both anchors can be measured.
+        while (messageListBounds == null || inputBounds == null || listState.layoutInfo.viewportSize.height <= 0) {
+            androidx.compose.runtime.withFrameNanos { }
         }
-        previousMessageCount = messageCount
+        val lastIndex = uiState.messages.lastIndex
+        if (lastIndex >= 0) {
+            scrollLatestMessageAboveInput(lastIndex)
+        }
+        previousMessageCount = uiState.messages.size
+        previousLastMessageId = uiState.messages.lastOrNull()?.id
+        initialPositionApplied = true
         initialMessageLoadFinished = true
     }
 
-    val density = LocalDensity.current
-    val imeBottom = WindowInsets.ime.getBottom(density)
-    LaunchedEffect(imeBottom) {
-        if (imeBottom > 0 && actionTarget == null && replyThreadRootId == null && uiState.messages.isNotEmpty()) {
-            val lastIndex = uiState.messages.lastIndex
-            if (lastIndex >= 0) {
-                listState.scrollToItem(lastIndex)
+    // The first input tap scrolls the tail into the predicted keyboard-safe
+    // area before asking Android to show the IME. Once its final inset settles,
+    // reconcile against the real composer position exactly once.
+    LaunchedEffect(imeBottomPx > 0) {
+        if (imeBottomPx <= 0) {
+            pendingKeyboardOpen = false
+            if (keyboardWasVisible) {
+                keyboardWasVisible = false
+                delay(120)
+                androidx.compose.runtime.withFrameNanos { }
+                if (initialPositionApplied && uiState.replyingTo == null && actionTarget == null && replyThreadRootId == null) {
+                    uiState.messages.lastIndex.takeIf { it >= 0 }?.let { scrollLatestMessageAboveInput(it) }
+                }
             }
+            return@LaunchedEffect
+        }
+        keyboardWasVisible = true
+        if (!pendingKeyboardOpen || !initialPositionApplied || uiState.replyingTo != null) return@LaunchedEffect
+        delay(260)
+        pendingKeyboardOpen = false
+        androidx.compose.runtime.withFrameNanos { }
+        val lastIndex = uiState.messages.lastIndex
+        val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@LaunchedEffect
+        if (lastIndex >= 0 && lastVisibleIndex >= lastIndex - 2 && actionTarget == null && replyThreadRootId == null) {
+            scrollLatestMessageAboveInput(lastIndex)
         }
     }
 
-    LaunchedEffect(uiState.messages.size, actionTarget?.id, replyThreadRootId) {
+    LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.id, actionTarget?.id, replyThreadRootId) {
+        val lastMessage = uiState.messages.lastOrNull()
+        val tailChangedToOwnMessage =
+            lastMessage != null && lastMessage.id != previousLastMessageId && lastMessage.senderId == currentUser.id
+        val tailChanged = lastMessage != null && lastMessage.id != previousLastMessageId
+        val optimisticIdReplacedByCanonical =
+            uiState.messages.size == previousMessageCount &&
+                previousLastMessageId?.startsWith("opt_") == true &&
+                lastMessage?.id?.startsWith("opt_") == false &&
+                lastMessage?.senderId == currentUser.id
+        if (com.jetamp.syndicate_app.BuildConfig.DEBUG) {
+            android.util.Log.d(
+                "SyndicScroll",
+                "effect count=${uiState.messages.size} previousCount=$previousMessageCount last=${lastMessage?.id} previousLast=$previousLastMessageId tailChanged=$tailChanged ownTailChanged=$tailChangedToOwnMessage optimisticReplaced=$optimisticIdReplacedByCanonical initialized=$initialPositionApplied keyboardBottom=$imeBottomPx"
+            )
+        }
+        if (!initialPositionApplied) {
+            previousMessageCount = uiState.messages.size
+            previousLastMessageId = lastMessage?.id
+            return@LaunchedEffect
+        }
         if (
             actionTarget == null && replyThreadRootId == null &&
-            initialMessageLoadFinished && uiState.messages.size > previousMessageCount
+            initialMessageLoadFinished &&
+            (tailChanged && !optimisticIdReplacedByCanonical)
         ) {
             val lastIndex = uiState.messages.lastIndex
             if (lastIndex >= 0) {
-                val lastMsg = uiState.messages.lastOrNull()
-                val isMine = lastMsg?.senderId == currentUser.id
                 val visibleItems = listState.layoutInfo.visibleItemsInfo
                 val isAtBottom = visibleItems.isEmpty() || visibleItems.last().index >= previousMessageCount - 3
 
-                if (isMine || isAtBottom) {
-                    listState.animateScrollToItem(lastIndex)
+                // A new message only follows the tail when the reader was
+                // already there. A sent-message ack or sync insertion must not
+                // pull someone back down after they scrolled up to read history.
+                if (isAtBottom || tailChangedToOwnMessage) {
+                    scrollLatestMessageAboveInput(lastIndex)
                 }
             }
         }
         previousMessageCount = uiState.messages.size
+        previousLastMessageId = lastMessage?.id
     }
 
     LaunchedEffect(initialShareFiles) {
@@ -345,11 +471,10 @@ fun ChatRoomScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .navigationBarsPadding()
-                    .imePadding()
                     .hazeSource(hazeState)
                     .onGloballyPositioned { chatCoordinates = it }
                     .pointerInput(Unit) {
@@ -365,21 +490,26 @@ fun ChatRoomScreen(
                     }
             ) {
                 // Daftar pesan (LazyColumn)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                ) {
+                Box(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
-                            .onSizeChanged { messageListHeight = it.height },
+                            .onSizeChanged { messageListHeight = it.height }
+                            .onGloballyPositioned { messageListBounds = it.boundsInRoot() },
                         contentPadding = PaddingValues(
                             start = 12.dp,
                             top = if (uiState.statusNote == null) 110.dp else 148.dp,
                             end = 12.dp,
-                            bottom = 92.dp
+                            // Keep the last message clear of the floating composer
+                            // and the keyboard while the list itself stays full-size.
+                            bottom = with(density) {
+                                (inputBounds?.height ?: 0f).toDp() +
+                                    maxOf(
+                                        WindowInsets.ime.getBottom(this),
+                                        if (pendingKeyboardOpen) anticipatedImeHeightPx else 0
+                                    ).toDp() + 24.dp
+                            }
                         ),
                         verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom)
                     ) {
@@ -482,12 +612,18 @@ fun ChatRoomScreen(
                         )
                     }
 
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .zIndex(3f)
-                    ) {
+                    // (Scrim dihapus)
+                }
+
+                // Floating composer overlays the message viewport. The list's
+                // dynamic bottom padding above reserves its visible area.
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .imePadding()
+                        .zIndex(3f)
+                ) {
                 AnimatedVisibility(
                     visible = uiState.isPeerTyping,
                     enter = fadeIn() + expandVertically(),
@@ -538,15 +674,11 @@ fun ChatRoomScreen(
                         onCancelRecord = { viewModel.cancelVoiceRecording() },
                         onSendRecord = { viewModel.sendVoiceRecording() },
                         focusRequester = inputFocusRequester,
-                        onFocus = { requestInputFocusAndScroll() }
+                        keyboardVisible = imeBottomPx > 0,
+                        onFocus = { prepareInputFocusAndScroll() }
                     )
                 }
-                    }
-
-                    // (Scrim dihapus)
                 }
-
-
             }
 
             // Header overlays the scroll surface and remains crisp. The translucent
@@ -596,7 +728,7 @@ fun ChatRoomScreen(
                                 "media" -> target.fileName?.takeIf { it.isNotBlank() } ?: target.body
                                 "voice" -> target.body.ifBlank { "[Pesan Suara]" }
                                 "ping" -> "PING!!!"
-                                else -> if (target.body.startsWith("[Balas ke:")) target.body.substringAfter("]\n") else target.body
+                                else -> if (target.body.startsWith("[Balas ke:")) target.body.substringAfterLast("]\n") else target.body
                             }
                             clipboardManager.setText(AnnotatedString(txt))
                             actionTarget = null
@@ -658,10 +790,78 @@ fun ChatRoomScreen(
                 Camera2CaptureDialog(
                     onDismiss = { showCamera2 = false },
                     onCaptured = { file ->
-                        viewModel.sendAttachment(Uri.fromFile(file))
+                        cameraPreviewFile = file
                         showCamera2 = false
                     }
                 )
+            }
+            cameraPreviewFile?.let { file ->
+                CapturedCameraPreviewDialog(
+                    file = file,
+                    onRetake = {
+                        file.delete()
+                        cameraPreviewFile = null
+                        showCamera2 = true
+                    },
+                    onSend = {
+                        viewModel.sendAttachment(Uri.fromFile(file))
+                        cameraPreviewFile = null
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapturedCameraPreviewDialog(
+    file: File,
+    onRetake: () -> Unit,
+    onSend: () -> Unit
+) {
+    var preview by remember(file.absolutePath) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(file.absolutePath) {
+        preview = withContext(Dispatchers.IO) {
+            runCatching {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)).asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    Dialog(
+        onDismissRequest = onRetake,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().background(Color.Black).padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val image = preview
+                if (image != null) {
+                    Image(
+                        bitmap = image,
+                        contentDescription = "Pratinjau foto kamera",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Text("Menyiapkan pratinjau…", color = Color.White)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier.weight(1f).height(54.dp).clip(CircleShape)
+                        .background(Color(0xFF18283D)).clickable(onClick = onRetake),
+                    contentAlignment = Alignment.Center
+                ) { Text("Ambil ulang", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                Box(
+                    modifier = Modifier.weight(1f).height(54.dp).clip(CircleShape)
+                        .background(Color(0xFF087FE5)).clickable(onClick = onSend),
+                    contentAlignment = Alignment.Center
+                ) { Text("Kirim foto", color = Color.White, fontWeight = FontWeight.SemiBold) }
             }
         }
     }

@@ -42,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +50,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -66,6 +69,7 @@ import com.jetamp.syndicate_app.data.formatVoiceDuration
 
 import com.jetamp.syndicate_app.ui.theme.SyndicColors
 import com.jetamp.syndicate_app.ui.theme.SyndicShapes
+import kotlinx.coroutines.launch
 
 @Composable
 fun ModernChatInputBar(
@@ -86,9 +90,24 @@ fun ModernChatInputBar(
     onCancelRecord: () -> Unit = {},
     onSendRecord: () -> Unit = {},
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
-    onFocus: () -> Unit = {}
+    keyboardVisible: Boolean = false,
+    onFocus: suspend () -> Unit = {}
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val focusScope = rememberCoroutineScope()
+    var textFieldCanFocus by remember { mutableStateOf(false) }
+    var hadVisibleKeyboard by remember { mutableStateOf(false) }
+
+    fun focusAfterPreparingRoom() {
+        focusScope.launch {
+            onFocus()
+            textFieldCanFocus = true
+            androidx.compose.runtime.withFrameNanos { }
+            focusRequester?.requestFocus()
+            keyboardController?.show()
+        }
+    }
 
     var textState by remember { mutableStateOf(input) }
     var showAttachmentMenu by remember { mutableStateOf(false) }
@@ -114,6 +133,21 @@ fun ModernChatInputBar(
             textState = input
         }
     }
+    LaunchedEffect(replyingTo?.id) {
+        if (replyingTo != null) textFieldCanFocus = true
+    }
+    LaunchedEffect(keyboardVisible) {
+        if (keyboardVisible) {
+            hadVisibleKeyboard = true
+        } else if (hadVisibleKeyboard) {
+            // A closed IME must return the field to the guarded first-tap path.
+            // Otherwise the still-focused BasicTextField reopens the keyboard
+            // directly and bypasses the room's pre-scroll step.
+            hadVisibleKeyboard = false
+            textFieldCanFocus = false
+            focusManager.clearFocus(force = true)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -122,9 +156,7 @@ fun ModernChatInputBar(
             .clickable(
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() }
-            ) {
-                onFocus()
-            }
+            ) { focusAfterPreparingRoom() }
     ) {
 
         // Voice recording replaces the normal input.
@@ -234,8 +266,7 @@ fun ModernChatInputBar(
                         textState += emoji
                         onInputChange(textState)
                         showAttachmentMenu = false
-                        onFocus()
-                        keyboardController?.show()
+                        focusAfterPreparingRoom()
                     }
                 )
             }
@@ -280,8 +311,7 @@ fun ModernChatInputBar(
                             showAttachmentMenu = opening
                             if (opening) keyboardController?.hide()
                             else {
-                                onFocus()
-                                keyboardController?.show()
+                                focusAfterPreparingRoom()
                             }
                         }
                 )
@@ -295,6 +325,7 @@ fun ModernChatInputBar(
                     fontFamily = FontFamily.SansSerif
                 )
 
+                Box(modifier = Modifier.weight(1f)) {
                 BasicTextField(
                     value = textState,
                     onValueChange = {
@@ -310,10 +341,13 @@ fun ModernChatInputBar(
                         capitalization = KeyboardCapitalization.Sentences
                     ),
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .heightIn(min = 20.dp)
+                        .focusProperties { canFocus = textFieldCanFocus }
                         .onFocusChanged { state ->
-                            if (state.isFocused) showAttachmentMenu = false
+                            if (state.isFocused) {
+                                showAttachmentMenu = false
+                            }
                         }
                         .then(
                             if (focusRequester != null)
@@ -337,6 +371,17 @@ fun ModernChatInputBar(
                         }
                     }
                 )
+                    if (!textFieldCanFocus) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() }
+                                ) { focusAfterPreparingRoom() }
+                        )
+                    }
+                }
 
                 Spacer(Modifier.width(6.dp))
 
