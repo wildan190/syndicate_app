@@ -2,7 +2,11 @@ defmodule SyndicCoreWeb.Endpoint do
   use Phoenix.Endpoint, otp_app: :syndic_core
 
   socket "/socket", SyndicCoreWeb.UserSocket,
-    websocket: true,
+    websocket: [
+      compress: true,
+      timeout: 60_000,
+      max_frame_size: 1_048_576
+    ],
     longpoll: false
 
   plug Plug.RequestId

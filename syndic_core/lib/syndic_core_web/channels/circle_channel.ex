@@ -70,6 +70,54 @@ defmodule SyndicCoreWeb.CircleChannel do
     end
   end
 
+  def handle_in("ack_messages", %{"message_ids" => message_ids} = payload, socket)
+      when is_list(message_ids) do
+    user = socket.assigns.current_user
+    ack_type = Map.get(payload, "ack_type", "delivered")
+
+    acked_ids =
+      message_ids
+      |> Enum.take(100)
+      |> Enum.reduce([], fn id, acc ->
+        case Relay.ack_message(user, id, ack_type) do
+          {:ok, msg} -> [msg.id | acc]
+          _ -> acc
+        end
+      end)
+      |> Enum.reverse()
+
+    {:reply, {:ok, %{message_ids: acked_ids}}, socket}
+  end
+
+  def handle_in("sync_messages", payload, socket) do
+    room = %{type: socket.assigns.room_type, id: socket.assigns.room_id}
+    since = Map.get(payload, "since")
+    limit = Map.get(payload, "limit", 100)
+
+    {:ok, messages} =
+      Relay.list_pending_messages(socket.assigns.current_user, room, since: since, limit: limit)
+
+    serialized =
+      Enum.map(messages, fn m ->
+        %{
+          id: m.id,
+          room_type: m.room_type,
+          room_id: m.room_id,
+          circle_id: m.room_id,
+          sender_id: m.sender_id,
+          kind: m.kind,
+          body: m.body,
+          metadata: m.metadata,
+          delivered_at: m.delivered_at,
+          read_at: m.read_at,
+          expires_at: m.expires_at,
+          inserted_at: m.inserted_at
+        }
+      end)
+
+    {:reply, {:ok, %{messages: serialized}}, socket}
+  end
+
   def handle_in("user_typing", payload, socket) do
     user = socket.assigns.current_user
     is_typing = Map.get(payload, "typing", true)

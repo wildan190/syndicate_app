@@ -8,10 +8,22 @@ config :syndic_core, SyndicCore.Repo,
   database: System.get_env("PGDATABASE", "syndic_core_dev"),
   stacktrace: true,
   show_sensitive_data_on_credential_error: true,
-  pool_size: 10
+  pool_size: 15,
+  queue_target: 50,
+  queue_interval: 1000,
+  prepare: :named
 
 config :syndic_core, SyndicCoreWeb.Endpoint,
-  http: [ip: {0, 0, 0, 0}, port: String.to_integer(System.get_env("PORT", "4000"))],
+  http: [
+    ip: {0, 0, 0, 0},
+    port: String.to_integer(System.get_env("PORT", "4000")),
+    thousand_island_options: [
+      num_acceptors: 32,
+      transport_options: [nodelay: true, keepalive: true]
+    ],
+    http_options: [compress: true, compress_threshold: 256],
+    websocket_options: [compress: true]
+  ],
   check_origin: false,
   code_reloader: true,
   debug_errors: true,

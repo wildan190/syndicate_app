@@ -5,6 +5,12 @@ defmodule SyndicCore.Relay do
   Pesan menempel pada *ruang* (`SyndicCore.Rooms`): `"circle"` = chat grup,
   `"direct"` = chat 2 orang. Relay tidak peduli jenis ruangnya — otorisasi dan
   topik realtime diturunkan lewat Rooms.
+
+  Untuk latensi serendah mungkin (termasuk koneksi lintas negara), broadcast
+  WebSocket (`new_message`, `ping_received`, `message_acked`, `message_deleted`)
+  dikirim langsung segera setelah transaksi DB commit, tanpa menunggu polling Outbox.
+  Event tetap dicatat di Transactional Outbox untuk consumer asinkron (FCM push,
+  retensi, dan audit).
   """
 
   import Ecto.Query
@@ -43,7 +49,18 @@ defmodule SyndicCore.Relay do
           aggregate_type: room.type,
           aggregate_id: room.id,
           actor_id: sender.id,
-          payload: %{
+          payload: build_message_payload(msg, sender, room)
+        }
+      end)
+      |> Repo.transaction()
+
+    case result do
+      {:ok, %{message: msg}} ->
+        topic = Rooms.topic(room)
+        payload = build_message_payload(msg, sender, room)
+
+        if kind == "ping" do
+          SyndicCoreWeb.Endpoint.broadcast!(topic, "ping_received", %{
             message_id: msg.id,
             room_type: room.type,
             room_id: room.id,
@@ -51,18 +68,13 @@ defmodule SyndicCore.Relay do
             sender_id: sender.id,
             sender_pin: sender.pin,
             sender_name: sender.display_name,
-            kind: msg.kind,
-            body: msg.body,
-            metadata: msg.metadata,
-            expires_at: msg.expires_at,
+            body: "PING!!!",
             inserted_at: msg.inserted_at
-          }
-        }
-      end)
-      |> Repo.transaction()
+          })
+        else
+          SyndicCoreWeb.Endpoint.broadcast!(topic, "new_message", payload)
+        end
 
-    case result do
-      {:ok, %{message: msg}} ->
         Outbox.notify_relay()
         {:ok, msg}
 
@@ -87,76 +99,104 @@ defmodule SyndicCore.Relay do
         if not Rooms.member_of?(msg.room_type, msg.room_id, actor.id) do
           {:error, :forbidden}
         else
-          now = DateTime.utc_now()
-          sender = Repo.get(User, msg.sender_id)
-
-          receipt_enabled? =
-            (actor.read_receipts_enabled and sender) && sender.read_receipts_enabled
-
-          updates =
+          # Fast-path: hindari transaksi DB dan broadcast duplikat jika status ACK sudah tercapai.
+          already_acked? =
             case ack_type do
-              "read" ->
-                %{
-                  delivered_at: msg.delivered_at || now,
-                  read_at: if(receipt_enabled?, do: now, else: nil)
-                }
-
-              _ ->
-                %{
-                  delivered_at: msg.delivered_at || now,
-                  read_at: if(receipt_enabled?, do: msg.read_at, else: nil)
-                }
+              "read" -> not is_nil(msg.read_at) and not is_nil(msg.delivered_at)
+              _ -> not is_nil(msg.delivered_at)
             end
 
-          result =
-            Multi.new()
-            |> Multi.update(:message, Message.changeset(msg, updates))
-            |> Outbox.append(:message_acked, fn %{message: updated} ->
-              %{
-                event_type: Types.message_acked(),
-                aggregate_type: updated.room_type,
-                aggregate_id: updated.room_id,
-                actor_id: actor.id,
-                payload: %{
-                  message_id: updated.id,
-                  room_type: updated.room_type,
-                  room_id: updated.room_id,
-                  circle_id: updated.room_id,
-                  acked_by: actor.id,
-                  ack_type: ack_type,
-                  delivered_at: updated.delivered_at,
-                  read_at: updated.read_at
-                }
-              }
-            end)
-            |> Repo.transaction()
-
-          case result do
-            {:ok, %{message: updated}} ->
-              Outbox.notify_relay()
-              {:ok, updated}
-
-            {:error, _step, reason, _} ->
-              {:error, reason}
+          if already_acked? do
+            {:ok, msg}
+          else
+            persist_ack(actor, msg, ack_type)
           end
         end
     end
   end
 
-  def list_pending_messages(%User{}, room) when is_map(room) do
+  defp persist_ack(%User{} = actor, %Message{} = msg, ack_type) do
     now = DateTime.utc_now()
 
-    messages =
+    receipt_enabled? =
+      ack_type == "read" and
+        actor.read_receipts_enabled and
+        sender_read_receipts_enabled?(msg.sender_id)
+
+    updates =
+      case ack_type do
+        "read" ->
+          %{
+            delivered_at: msg.delivered_at || now,
+            read_at: if(receipt_enabled?, do: now, else: nil)
+          }
+
+        _ ->
+          %{
+            delivered_at: msg.delivered_at || now,
+            read_at: msg.read_at
+          }
+      end
+
+    result =
+      Multi.new()
+      |> Multi.update(:message, Message.changeset(msg, updates))
+      |> Outbox.append(:message_acked, fn %{message: updated} ->
+        %{
+          event_type: Types.message_acked(),
+          aggregate_type: updated.room_type,
+          aggregate_id: updated.room_id,
+          actor_id: actor.id,
+          payload: build_ack_payload(updated, actor.id, ack_type)
+        }
+      end)
+      |> Repo.transaction()
+
+    case result do
+      {:ok, %{message: updated}} ->
+        topic = Rooms.topic(%{type: updated.room_type, id: updated.room_id})
+
+        SyndicCoreWeb.Endpoint.broadcast!(
+          topic,
+          "message_acked",
+          build_ack_payload(updated, actor.id, ack_type)
+        )
+
+        Outbox.notify_relay()
+        {:ok, updated}
+
+      {:error, _step, reason, _} ->
+        {:error, reason}
+    end
+  end
+
+  defp sender_read_receipts_enabled?(sender_id) do
+    SyndicCore.FastCache.fetch({:read_receipts, sender_id}, 15_000, fn ->
+      Repo.one(from u in User, where: u.id == ^sender_id, select: u.read_receipts_enabled) == true
+    end)
+  end
+
+  def list_pending_messages(%User{}, room, opts \\ []) when is_map(room) do
+    now = DateTime.utc_now()
+    since = Keyword.get(opts, :since)
+    limit = Keyword.get(opts, :limit, 100) |> min(200) |> max(1)
+
+    query =
       from(m in Message,
         where:
           m.room_type == ^room.type and m.room_id == ^room.id and
             (is_nil(m.expires_at) or m.expires_at > ^now),
         order_by: [asc: m.inserted_at],
-        limit: 100
+        limit: ^limit
       )
-      |> Repo.all()
 
-    {:ok, messages}
+    query =
+      case parse_since(since) do
+        {:ok, since_dt} -> from(m in query, where: m.inserted_at > ^since_dt)
+        _ -> query
+      end
+
+    {:ok, Repo.all(query)}
   end
 
   def delete_message(%User{} = actor, message_id) do
@@ -167,6 +207,13 @@ defmodule SyndicCore.Relay do
       %Message{} = msg ->
         with {:ok, room} <- Rooms.resolve(msg.room_type, msg.room_id, actor),
              true <- Rooms.can_moderate?(room, msg.sender_id, actor.id) do
+          payload = %{
+            message_id: msg.id,
+            room_type: msg.room_type,
+            room_id: msg.room_id,
+            circle_id: msg.room_id
+          }
+
           result =
             Multi.new()
             |> Multi.delete(:message, msg)
@@ -176,18 +223,15 @@ defmodule SyndicCore.Relay do
                 aggregate_type: deleted.room_type,
                 aggregate_id: deleted.room_id,
                 actor_id: actor.id,
-                payload: %{
-                  message_id: deleted.id,
-                  room_type: deleted.room_type,
-                  room_id: deleted.room_id,
-                  circle_id: deleted.room_id
-                }
+                payload: payload
               }
             end)
             |> Repo.transaction()
 
           case result do
             {:ok, %{message: deleted}} ->
+              topic = Rooms.topic(%{type: deleted.room_type, id: deleted.room_id})
+              SyndicCoreWeb.Endpoint.broadcast!(topic, "message_deleted", payload)
               Outbox.notify_relay()
               {:ok, deleted}
 
@@ -200,4 +244,45 @@ defmodule SyndicCore.Relay do
         end
     end
   end
+
+  defp build_message_payload(msg, sender, room) do
+    %{
+      message_id: msg.id,
+      room_type: room.type,
+      room_id: room.id,
+      circle_id: room.id,
+      sender_id: sender.id,
+      sender_pin: sender.pin,
+      sender_name: sender.display_name,
+      kind: msg.kind,
+      body: msg.body,
+      metadata: msg.metadata,
+      expires_at: msg.expires_at,
+      inserted_at: msg.inserted_at
+    }
+  end
+
+  defp build_ack_payload(updated, actor_id, ack_type) do
+    %{
+      message_id: updated.id,
+      room_type: updated.room_type,
+      room_id: updated.room_id,
+      circle_id: updated.room_id,
+      acked_by: actor_id,
+      ack_type: ack_type,
+      delivered_at: updated.delivered_at,
+      read_at: updated.read_at
+    }
+  end
+
+  defp parse_since(%DateTime{} = dt), do: {:ok, dt}
+
+  defp parse_since(str) when is_binary(str) and str != "" do
+    case DateTime.from_iso8601(str) do
+      {:ok, dt, _offset} -> {:ok, dt}
+      _ -> :error
+    end
+  end
+
+  defp parse_since(_), do: :error
 end

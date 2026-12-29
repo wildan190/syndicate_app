@@ -111,23 +111,25 @@ defmodule SyndicCore.Accounts do
   end
 
   def verify_token(token, device_id \\ nil) when is_binary(token) do
-    query =
-      from t in UserToken,
-        join: u in assoc(t, :user),
-        where: t.token == ^token and is_nil(t.revoked_at),
-        preload: [user: u]
+    SyndicCore.FastCache.fetch({:verify_token, token, device_id}, 5_000, fn ->
+      query =
+        from t in UserToken,
+          join: u in assoc(t, :user),
+          where: t.token == ^token and is_nil(t.revoked_at),
+          preload: [user: u]
 
-    query =
-      if is_binary(device_id) and device_id != "" do
-        from [t, u] in query, where: t.device_id == ^device_id
-      else
-        query
+      query =
+        if is_binary(device_id) and device_id != "" do
+          from [t, u] in query, where: t.device_id == ^device_id
+        else
+          query
+        end
+
+      case Repo.one(query) do
+        %UserToken{user: user} = user_token -> {:ok, user, user_token}
+        nil -> {:error, :unauthorized}
       end
-
-    case Repo.one(query) do
-      %UserToken{user: user} = user_token -> {:ok, user, user_token}
-      nil -> {:error, :unauthorized}
-    end
+    end)
   end
 
   def get_user(id), do: Repo.get(User, id)
@@ -159,10 +161,12 @@ defmodule SyndicCore.Accounts do
 
     if is_nil(user.last_seen_at) or
          DateTime.diff(now, user.last_seen_at, :second) >= @last_seen_throttle_seconds do
-      case user |> Ecto.Changeset.change(last_seen_at: now) |> Repo.update() do
-        {:ok, updated} -> updated
-        {:error, _reason} -> user
-      end
+      Task.Supervisor.start_child(SyndicCore.TaskSupervisor, fn ->
+        from(u in User, where: u.id == ^user.id)
+        |> Repo.update_all(set: [last_seen_at: now])
+      end)
+
+      %{user | last_seen_at: now}
     else
       user
     end

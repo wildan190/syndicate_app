@@ -27,7 +27,10 @@ defmodule SyndicCore.Consumers.MessagePushConsumer do
 
   @impl true
   def handle_info({:domain_event, %Envelope{} = envelope}, state) do
-    Consumer.process_idempotently(@consumer_name, envelope, &handle_event/1)
+    Task.Supervisor.start_child(SyndicCore.TaskSupervisor, fn ->
+      Consumer.process_idempotently(@consumer_name, envelope, &handle_event/1)
+    end)
+
     {:noreply, state}
   end
 
@@ -92,11 +95,13 @@ defmodule SyndicCore.Consumers.MessagePushConsumer do
             "FCM fanout started room_type=#{room_type} recipients=#{length(recipients)} devices=#{length(tokens)}"
           )
 
+          avatar_url = sender_avatar_url(payload)
+
           tokens
           |> Enum.group_by(&elem(&1, 1), &elem(&1, 0))
           |> Enum.each(fn {user_id, user_tokens} ->
             delivered? =
-              Enum.map(user_tokens, &send_push(&1, payload, room_type, room_id))
+              Enum.map(user_tokens, &send_push(&1, payload, room_type, room_id, avatar_url))
               |> Enum.any?(&(&1 == :ok))
 
             if delivered?, do: mark_delivered(user_id, payload)
@@ -165,9 +170,8 @@ defmodule SyndicCore.Consumers.MessagePushConsumer do
     )
   end
 
-  defp send_push(token, payload, room_type, room_id) do
+  defp send_push(token, payload, room_type, room_id, sender_avatar_url) do
     sender_name = field(payload, "sender_name", :sender_name) || "Seseorang"
-    sender_avatar_url = sender_avatar_url(payload)
     message_kind = field(payload, "kind", :kind) || "text"
     message_body = field(payload, "body", :body) || ""
     metadata = field(payload, "metadata", :metadata) || %{}

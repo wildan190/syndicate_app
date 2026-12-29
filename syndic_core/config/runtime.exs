@@ -24,7 +24,10 @@ if config_env() == :prod do
 
   config :syndic_core, SyndicCore.Repo,
     url: database_url,
-    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "20"),
+    queue_target: 50,
+    queue_interval: 1000,
+    prepare: :named,
     socket_options: maybe_ipv6
 
   secret_key_base =
@@ -43,7 +46,13 @@ if config_env() == :prod do
     url: [host: host, port: 443, scheme: "https"],
     http: [
       ip: {0, 0, 0, 0, 0, 0, 0, 0},
-      port: port
+      port: port,
+      thousand_island_options: [
+        num_acceptors: 64,
+        transport_options: [nodelay: true, keepalive: true]
+      ],
+      http_options: [compress: true, compress_threshold: 256],
+      websocket_options: [compress: true]
     ],
     secret_key_base: secret_key_base
 end

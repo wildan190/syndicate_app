@@ -57,7 +57,7 @@ defmodule SyndicCore.Events.Outbox do
   alias SyndicCore.Events.{Bus, Envelope, OutboxEvent}
 
   @poll_interval_ms 250
-  @batch_size 50
+  @batch_size 100
 
   # --- Transactional Ecto.Multi Helper ---
 
@@ -108,20 +108,30 @@ defmodule SyndicCore.Events.Outbox do
   @impl true
   def init(_opts) do
     schedule_poll(@poll_interval_ms)
-    {:ok, %{}}
+    {:ok, %{pending_notify: false}}
   end
 
   @impl true
   def handle_info(:poll_now, state) do
+    drain_mailbox_poll_nows()
     flush_pending()
-    {:noreply, state}
+    {:noreply, %{state | pending_notify: false}}
   end
 
   @impl true
   def handle_info(:poll_tick, state) do
+    drain_mailbox_poll_nows()
     flush_pending()
     schedule_poll(@poll_interval_ms)
     {:noreply, state}
+  end
+
+  defp drain_mailbox_poll_nows do
+    receive do
+      :poll_now -> drain_mailbox_poll_nows()
+    after
+      0 -> :ok
+    end
   end
 
   defp schedule_poll(interval) do
@@ -139,7 +149,37 @@ defmodule SyndicCore.Events.Outbox do
         )
         |> Repo.all()
 
-      Enum.each(events, &dispatch_event/1)
+      if events != [] do
+        now = DateTime.utc_now()
+
+        {published_ids, failed} =
+          Enum.reduce(events, {[], []}, fn record, {pub_acc, fail_acc} ->
+            case dispatch_event(record) do
+              :ok -> {[record.id | pub_acc], fail_acc}
+              {:error, reason} -> {pub_acc, [{record, reason} | fail_acc]}
+            end
+          end)
+
+        if published_ids != [] do
+          from(e in OutboxEvent, where: e.id in ^published_ids)
+          |> Repo.update_all(
+            set: [status: "published", published_at: now],
+            inc: [attempts: 1]
+          )
+        end
+
+        Enum.each(failed, fn {record, reason} ->
+          Logger.warning("Failed to publish outbox event #{record.event_id}: #{inspect(reason)}")
+
+          record
+          |> OutboxEvent.changeset(%{
+            attempts: record.attempts + 1,
+            error_message: inspect(reason)
+          })
+          |> Repo.update!()
+        end)
+      end
+
       length(events)
     end)
   rescue
@@ -161,25 +201,6 @@ defmodule SyndicCore.Events.Outbox do
       occurred_at: record.inserted_at
     }
 
-    case Bus.publish(envelope) do
-      :ok ->
-        record
-        |> OutboxEvent.changeset(%{
-          status: "published",
-          published_at: DateTime.utc_now(),
-          attempts: record.attempts + 1
-        })
-        |> Repo.update!()
-
-      {:error, reason} ->
-        Logger.warning("Failed to publish outbox event #{record.event_id}: #{inspect(reason)}")
-
-        record
-        |> OutboxEvent.changeset(%{
-          attempts: record.attempts + 1,
-          error_message: inspect(reason)
-        })
-        |> Repo.update!()
-    end
+    Bus.publish(envelope)
   end
 end

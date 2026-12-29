@@ -2,28 +2,20 @@ defmodule SyndicCore.PresenceTracker do
   @moduledoc """
   Pelacak koneksi socket per pengguna (multi-perangkat, ref-counted).
 
-  Setiap `SyndicCoreWeb.UserSocket` yang berhasil diautentikasi mendaftarkan
-  dirinya di sini. Transisi 0 -> 1 socket menandai pengguna ONLINE, dan
-  1 -> 0 socket menandai OFFLINE. Kedua transisi:
-
-    * memperbarui `users.last_seen_at`,
-    * menerbitkan event domain `profiles.presence_changed` lewat Transactional
-      Outbox (diteruskan realtime oleh `CircleFanoutConsumer` ke audiens
-      yang diizinkan setelan privacy).
-
-  `effective_presence/1` menggabungkan status manual (available/busy/away/brb)
-  dengan status koneksi: bila tidak ada socket hidup, pengguna selalu tampak
-  `offline` apa pun nilai kolom `presence`.
+  Lookup `online?/1` dilayani langsung oleh ETS lock-free (`:read_concurrency`),
+  sedangkan penulisan DB (`last_seen_at` & outbox event) dijalankan asinkron lewat
+  `SyndicCore.TaskSupervisor` agar GenServer tidak pernah terblokir oleh Postgres.
   """
 
   use GenServer
 
-  alias Ecto.Changeset
+  import Ecto.Query
   alias Ecto.Multi
   alias SyndicCore.Repo
   alias SyndicCore.Accounts.User
   alias SyndicCore.Events.{Outbox, Types}
 
+  @ets_table :syndic_presence_online
   @heartbeat_ms 60_000
 
   # ---------------------------------------------------------------- API
@@ -42,9 +34,14 @@ defmodule SyndicCore.PresenceTracker do
     GenServer.cast(__MODULE__, {:offline, socket_pid, user_id})
   end
 
-  @doc "True bila pengguna punya minimal satu socket websocket hidup."
+  @doc "True bila pengguna punya minimal satu socket websocket hidup (O(1) lock-free ETS)."
   def online?(user_id) when is_binary(user_id) do
-    GenServer.call(__MODULE__, {:online?, user_id})
+    case :ets.lookup(@ets_table, user_id) do
+      [{^user_id, count}] when count > 0 -> true
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
   end
 
   @doc """
@@ -62,6 +59,13 @@ defmodule SyndicCore.PresenceTracker do
 
   @impl true
   def init(_opts) do
+    :ets.new(@ets_table, [
+      :set,
+      :public,
+      :named_table,
+      read_concurrency: true
+    ])
+
     {:ok, %{monitors: %{}, counts: %{}}}
   end
 
@@ -75,16 +79,22 @@ defmodule SyndicCore.PresenceTracker do
 
       false ->
         ref = Process.monitor(pid)
-        was_zero = Map.get(state.counts, user_id, 0) == 0
+        new_count = Map.get(state.counts, user_id, 0) + 1
+        was_zero = new_count == 1
+        :ets.insert(@ets_table, {user_id, new_count})
 
         state = %{
           monitors: Map.put(state.monitors, key, ref),
-          counts: Map.update(state.counts, user_id, 1, &(&1 + 1))
+          counts: Map.put(state.counts, user_id, new_count)
         }
 
-        if was_zero, do: emit_transition(user_id, :online)
-        schedule_heartbeat(user_id)
+        if was_zero do
+          Task.Supervisor.start_child(SyndicCore.TaskSupervisor, fn ->
+            emit_transition(user_id, :online)
+          end)
+        end
 
+        schedule_heartbeat(user_id)
         {:noreply, state}
     end
   end
@@ -92,11 +102,6 @@ defmodule SyndicCore.PresenceTracker do
   def handle_cast({:offline, pid, user_id}, state) do
     state = drop_socket(state, pid, user_id)
     {:noreply, state}
-  end
-
-  @impl true
-  def handle_call({:online?, user_id}, _from, state) do
-    {:reply, Map.get(state.counts, user_id, 0) > 0, state}
   end
 
   @impl true
@@ -114,7 +119,10 @@ defmodule SyndicCore.PresenceTracker do
 
   def handle_info({:heartbeat, user_id}, state) do
     if Map.get(state.counts, user_id, 0) > 0 do
-      touch_last_seen(user_id)
+      Task.Supervisor.start_child(SyndicCore.TaskSupervisor, fn ->
+        touch_last_seen(user_id)
+      end)
+
       schedule_heartbeat(user_id)
     end
 
@@ -132,12 +140,21 @@ defmodule SyndicCore.PresenceTracker do
 
       {ref, monitors} ->
         Process.demonitor(ref, [:flush])
-        counts = Map.update(state.counts, user_id, 0, &max(&1 - 1, 0))
-        counts = if counts[user_id] == 0, do: Map.delete(counts, user_id), else: counts
+        new_count = max(Map.get(state.counts, user_id, 0) - 1, 0)
 
-        if counts[user_id] == 0 do
-          emit_transition(user_id, :offline)
-        end
+        counts =
+          if new_count == 0 do
+            :ets.delete(@ets_table, user_id)
+
+            Task.Supervisor.start_child(SyndicCore.TaskSupervisor, fn ->
+              emit_transition(user_id, :offline)
+            end)
+
+            Map.delete(state.counts, user_id)
+          else
+            :ets.insert(@ets_table, {user_id, new_count})
+            Map.put(state.counts, user_id, new_count)
+          end
 
         %{monitors: monitors, counts: counts}
     end
@@ -147,15 +164,10 @@ defmodule SyndicCore.PresenceTracker do
     Process.send_after(self(), {:heartbeat, user_id}, @heartbeat_ms)
   end
 
-  # Tulis transisi presence sebagai domain event lewat outbox agar konsumen
-  # realtime (CircleFanoutConsumer) menyebarkannya ke audiens yang berhak.
   defp emit_transition(user_id, :online) do
     case Repo.get(User, user_id) do
-      nil ->
-        :ok
-
-      user ->
-        publish_presence_event(user, normalize_online(user.presence))
+      nil -> :ok
+      user -> publish_presence_event(user, normalize_online(user.presence))
     end
   end
 
@@ -165,23 +177,23 @@ defmodule SyndicCore.PresenceTracker do
         :ok
 
       user ->
-        Repo.update!(Changeset.change(user, last_seen_at: DateTime.utc_now()))
+        touch_last_seen(user_id)
         publish_presence_event(user, "offline")
     end
   end
 
   defp touch_last_seen(user_id) do
-    case Repo.get(User, user_id) do
-      nil -> :ok
-      user -> Repo.update!(Changeset.change(user, last_seen_at: DateTime.utc_now()))
-    end
+    now = DateTime.utc_now()
+
+    from(u in User, where: u.id == ^user_id)
+    |> Repo.update_all(set: [last_seen_at: now])
   end
 
   defp publish_presence_event(%User{} = user, effective_presence) do
     now = DateTime.utc_now()
 
     Multi.new()
-    |> Multi.update(:user, Changeset.change(user, last_seen_at: now))
+    |> Multi.update(:user, Ecto.Changeset.change(user, last_seen_at: now))
     |> Outbox.append(:presence_changed, fn %{user: updated} ->
       %{
         event_type: Types.presence_changed(),

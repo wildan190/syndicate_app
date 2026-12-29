@@ -1,11 +1,16 @@
 defmodule SyndicCore.Consumers.CircleFanoutConsumer do
   @moduledoc """
-  Realtime Fan-out Consumer: pushes circle messages, ACKs, and presence updates to Phoenix Channels.
+  Realtime Fan-out Consumer: pushes privacy-filtered presence and profile updates to Phoenix Channels.
+  (Chat messages, ACKs, and deletions are broadcast directly by `SyndicCore.Relay` on commit
+  for minimum latency.)
   """
 
   use GenServer
   @behaviour SyndicCore.Events.Consumer
 
+  import Ecto.Query
+  alias SyndicCore.Repo
+  alias SyndicCore.Accounts.User
   alias SyndicCore.Events.{Bus, Consumer, Envelope, Types}
 
   @consumer_name "circle_fanout_consumer"
@@ -16,9 +21,6 @@ defmodule SyndicCore.Consumers.CircleFanoutConsumer do
 
   @impl true
   def init(_opts) do
-    Bus.subscribe(Types.message_sent())
-    Bus.subscribe(Types.message_acked())
-    Bus.subscribe(Types.message_deleted())
     Bus.subscribe(Types.presence_changed())
     Bus.subscribe(Types.profile_updated())
     {:ok, %{}}
@@ -32,32 +34,7 @@ defmodule SyndicCore.Consumers.CircleFanoutConsumer do
 
   @impl SyndicCore.Events.Consumer
   def handle_event(%Envelope{event_type: event_type, payload: payload}) do
-    room_type = Map.get(payload, "room_type") || Map.get(payload, :room_type) || "circle"
-
-    room_id =
-      Map.get(payload, "room_id") || Map.get(payload, :room_id) ||
-        Map.get(payload, "circle_id") || Map.get(payload, :circle_id)
-
-    room = %{type: room_type, id: room_id}
-
     cond do
-      event_type == Types.message_sent() and not is_nil(room_id) ->
-        SyndicCoreWeb.Endpoint.broadcast!(SyndicCore.Rooms.topic(room), "new_message", payload)
-        :ok
-
-      event_type == Types.message_acked() and not is_nil(room_id) ->
-        SyndicCoreWeb.Endpoint.broadcast!(SyndicCore.Rooms.topic(room), "message_acked", payload)
-        :ok
-
-      event_type == Types.message_deleted() and not is_nil(room_id) ->
-        SyndicCoreWeb.Endpoint.broadcast!(
-          SyndicCore.Rooms.topic(room),
-          "message_deleted",
-          payload
-        )
-
-        :ok
-
       event_type == Types.presence_changed() ->
         # Presence dikirim hanya ke penerima yang diizinkan oleh setelan privacy
         # target (per-topik `user:<id>`), bukan ke lobby publik, agar status
@@ -85,23 +62,23 @@ defmodule SyndicCore.Consumers.CircleFanoutConsumer do
         :ok
 
       target ->
-        # public_user(target, target) mengembalikan presence efektif
-        # (memperhitungkan koneksi socket) beserta last_seen_at terbaru.
         self_view = SyndicCore.Privacy.public_user(target, target)
 
+        outbound = %{
+          user_id: target.id,
+          pin: target.pin,
+          presence: self_view.presence,
+          last_seen_at: self_view.last_seen_at
+        }
+
         Enum.each(SyndicCore.Privacy.presence_audience(target), fn viewer_id ->
-          SyndicCoreWeb.Endpoint.broadcast!("user:#{viewer_id}", "presence_updated", %{
-            user_id: target.id,
-            pin: target.pin,
-            presence: self_view.presence,
-            last_seen_at: self_view.last_seen_at
-          })
+          SyndicCoreWeb.Endpoint.broadcast!("user:#{viewer_id}", "presence_updated", outbound)
         end)
     end
   end
 
   # Payload profil sudah disaring per pemirsa (bio/presence/last_seen boleh
-  # disembunyikan), sehingga broadcast dikirim satu-per-pemirsa.
+  # disembunyikan), sehingga pemirsa dimuat dalam satu batch query.
   defp broadcast_profile_update(payload) do
     user_id = Map.get(payload, "user_id") || Map.get(payload, :user_id)
 
@@ -110,17 +87,24 @@ defmodule SyndicCore.Consumers.CircleFanoutConsumer do
         :ok
 
       target ->
-        Enum.each(SyndicCore.Privacy.profile_audience(target), fn viewer_id ->
-          viewer = SyndicCore.Accounts.get_user(viewer_id)
+        viewer_ids = SyndicCore.Privacy.profile_audience(target)
 
-          if viewer do
-            SyndicCoreWeb.Endpoint.broadcast!(
-              "user:#{viewer_id}",
-              "profile_updated",
-              SyndicCore.Privacy.public_user(target, viewer)
-            )
-          end
-        end)
+        if viewer_ids != [] do
+          viewers_by_id =
+            from(u in User, where: u.id in ^viewer_ids)
+            |> Repo.all()
+            |> Map.new(&{&1.id, &1})
+
+          Enum.each(viewer_ids, fn viewer_id ->
+            if viewer = Map.get(viewers_by_id, viewer_id) do
+              SyndicCoreWeb.Endpoint.broadcast!(
+                "user:#{viewer_id}",
+                "profile_updated",
+                SyndicCore.Privacy.public_user(target, viewer)
+              )
+            end
+          end)
+        end
     end
   end
 end

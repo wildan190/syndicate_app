@@ -10,6 +10,8 @@ defmodule SyndicCore.Application do
         SyndicCoreWeb.Telemetry,
         SyndicCore.Repo,
         {Phoenix.PubSub, name: SyndicCore.PubSub},
+        {Task.Supervisor, name: SyndicCore.TaskSupervisor},
+        SyndicCore.FastCache,
         {Oban, Application.fetch_env!(:syndic_core, Oban)},
         # EDA Consumers
         SyndicCore.Consumers.CircleFanoutConsumer,
